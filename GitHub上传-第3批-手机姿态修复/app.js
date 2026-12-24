@@ -231,6 +231,7 @@
     livePoseRawAngles: null,
     livePoseLastTime: null,
     livePoseRenderAt: 0,
+    livePoseWarningShownAt: 0,
     segments: [],
     measureMode: false,
     drawingSegment: null,
@@ -748,19 +749,71 @@
       probe.style.cssText = "position:fixed;left:-4px;top:-4px;width:2px;height:2px;opacity:.01;pointer-events:none";
       document.body.appendChild(probe);
       let settled = false;
+      let frameCheckTimer = null;
       const finish = (supported) => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
+        window.clearTimeout(frameCheckTimer);
         probe.removeEventListener("loadeddata", onReady);
         probe.removeEventListener("error", onError);
+        probe.removeEventListener("seeked", onSeeked);
         probe.removeAttribute("src");
         probe.load();
         probe.remove();
         URL.revokeObjectURL(objectUrl);
         resolve(supported);
       };
-      const onReady = () => finish(probe.videoWidth > 0 && probe.videoHeight > 0);
+      const frameIsReadable = () => {
+        if (!probe.videoWidth || !probe.videoHeight) return false;
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = 64;
+          canvas.height = 36;
+          const context = canvas.getContext("2d", { willReadFrequently: true });
+          context.drawImage(probe, 0, 0, canvas.width, canvas.height);
+          const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+          let nonBlack = 0;
+          let lumaSum = 0;
+          let lumaSquareSum = 0;
+          let count = 0;
+          for (let index = 0; index < pixels.length; index += 16) {
+            const luma = 0.2126 * pixels[index] + 0.7152 * pixels[index + 1] + 0.0722 * pixels[index + 2];
+            if (luma > 8) nonBlack += 1;
+            lumaSum += luma;
+            lumaSquareSum += luma * luma;
+            count += 1;
+          }
+          if (!count) return false;
+          const mean = lumaSum / count;
+          const variance = Math.max(0, lumaSquareSum / count - mean * mean);
+          return nonBlack / count > 0.02 && variance > 6;
+        } catch {
+          return false;
+        }
+      };
+      const checkFrameSoon = (delay = 120) => {
+        window.clearTimeout(frameCheckTimer);
+        frameCheckTimer = window.setTimeout(() => finish(frameIsReadable()), delay);
+      };
+      const onSeeked = () => checkFrameSoon(140);
+      const onReady = () => {
+        if (!probe.videoWidth || !probe.videoHeight) {
+          finish(false);
+          return;
+        }
+        const duration = Number.isFinite(probe.duration) ? probe.duration : 0;
+        if (duration > 0.35) {
+          probe.addEventListener("seeked", onSeeked, { once: true });
+          try {
+            probe.currentTime = Math.min(Math.max(duration * 0.3, 0.1), 1.5);
+            return;
+          } catch {
+            // 无法跳转时直接检查当前已解码画面。
+          }
+        }
+        checkFrameSoon(180);
+      };
       const onError = () => finish(false);
       const timer = window.setTimeout(() => finish(false), timeoutMs);
       probe.muted = true;
@@ -3573,12 +3626,15 @@
         state.poseBusy = false;
         els.processingOverlay.hidden = true;
         renderWorkspace();
+        if (state.poseFrameTracking && state.analysisMode === "pose") {
+          scheduleLivePose(state.currentTime, 0);
+        }
       }
     }
   }
 
   function selectedPoseFrame() {
-    if (state.analysisMode === "pose" && state.poseFrameTracking && state.livePoseFrame) {
+    if (state.analysisMode === "pose" && state.poseFrameTracking) {
       return state.livePoseFrame;
     }
     return state.poseFrames.find((frame) => frame.id === state.poseSelectedId) || state.poseFrames[0] || null;
@@ -3642,6 +3698,7 @@
     state.livePoseRawAngles = null;
     state.livePoseLastTime = null;
     state.livePoseRenderAt = 0;
+    state.livePoseWarningShownAt = 0;
     els.poseTrackButton?.classList.remove("is-active");
     els.poseTrackButton?.setAttribute("aria-pressed", "false");
     if (els.poseTrackButtonLabel) els.poseTrackButtonLabel.textContent = "逐帧跟踪：关";
@@ -3694,6 +3751,7 @@
     ) {
       return;
     }
+    let liveOwnsOverlay = false;
     try {
       const stageInfo = inferPoseStageAtTime(state.currentTime);
       if (state.analysis.isDemo) {
@@ -3726,9 +3784,20 @@
         return;
       }
 
-      const runtime = state.poseRuntime?.landmarker
-        ? state.poseRuntime
-        : await ensurePoseRuntime(state.poseRunId, () => {});
+      const existingRuntime = state.poseRuntime?.landmarker ? state.poseRuntime : null;
+      if (!existingRuntime) {
+        liveOwnsOverlay = true;
+        els.processingOverlay.hidden = false;
+        updateProcessing(
+          0.04,
+          "正在准备逐帧姿态跟踪…",
+          "首次开启需要加载姿态模型与识别核心，完成后之后切换帧会直接识别。",
+        );
+      }
+      const runtime = existingRuntime
+        ? existingRuntime
+        : await ensurePoseRuntime(state.poseRunId, (progress, title, text) => updateProcessing(progress, title, text));
+      if (liveOwnsOverlay && !state.poseBusy) els.processingOverlay.hidden = true;
       if (requestId !== state.livePoseRequestId || !state.poseFrameTracking) return;
       const video = els.video;
       if (video.readyState < 2 || video.seeking) {
@@ -3745,7 +3814,22 @@
       canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
       const result = runtime.landmarker.detect(canvas);
       const raw = result.landmarks?.[0];
-      if (!raw || raw.length < 33 || requestId !== state.livePoseRequestId) return;
+      if (!raw || raw.length < 33 || requestId !== state.livePoseRequestId) {
+        if (requestId === state.livePoseRequestId && state.poseFrameTracking) {
+          if (state.livePoseFrame && Math.abs((state.livePoseFrame.time || 0) - state.currentTime) > 0.2) {
+            state.livePoseFrame = null;
+            state.livePoseRawAngles = null;
+            state.livePoseLastTime = null;
+            renderWorkspace();
+          }
+          const now = performance.now();
+          if (now - state.livePoseWarningShownAt > 3500) {
+            state.livePoseWarningShownAt = now;
+            showToast("当前帧没有识别到完整人体；逐帧跟踪保持开启，移动时间轴或让人物全身入镜后会继续识别。", "error");
+          }
+        }
+        return;
+      }
       const liveStage = inferPoseStageAtTime(state.currentTime);
       const landmarks = raw.map((landmark) => ({
         x: landmark.x,
@@ -3780,6 +3864,7 @@
       }
       void requestedTime;
     } catch (error) {
+      if (liveOwnsOverlay && !state.poseBusy) els.processingOverlay.hidden = true;
       if (requestId === state.livePoseRequestId && state.poseFrameTracking) {
         resetLivePoseTracking();
         renderWorkspace();
@@ -3803,11 +3888,13 @@
     state.livePoseFrame = null;
     state.livePoseRawAngles = null;
     state.livePoseLastTime = null;
+    state.livePoseWarningShownAt = 0;
     els.poseTrackButton.classList.toggle("is-active", enabled);
     els.poseTrackButton.setAttribute("aria-pressed", String(enabled));
     els.poseTrackButtonLabel.textContent = enabled ? "逐帧跟踪：开" : "逐帧跟踪：关";
     if (enabled) {
       pausePlayback();
+      renderWorkspace();
       scheduleLivePose(state.currentTime, 0);
       showToast("逐帧跟踪已开启：每次步进或跳转都会重新识别当前帧，并轻度平滑角度抖动");
     } else {
@@ -3838,7 +3925,12 @@
         state.poseSelectedId = state.poseFrames[0]?.id || null;
       } else if (!state.poseFrames.length && !state.poseBusy) {
         window.setTimeout(() => {
-          if (state.analysisMode === "pose" && state.analysis && !state.poseFrames.length) {
+          if (
+            state.analysisMode === "pose" &&
+            state.analysis &&
+            !state.poseFrames.length &&
+            !state.poseFrameTracking
+          ) {
             runPoseOperation(poseKeyframeSpecs().length ? "steps" : "frame");
           }
         }, 60);
@@ -5007,9 +5099,11 @@
       els.poseRingValue.style.strokeDashoffset = "320.44";
       els.poseScoreValue.textContent = "--";
       els.poseSourceLabel.textContent = "侧面二维姿态";
-      els.poseHeadline.textContent = "先识别一个关键帧";
+      els.poseHeadline.textContent = state.poseFrameTracking ? "逐帧跟踪已开启" : "先识别一个关键帧";
       els.poseDescription.textContent =
-        "点击“识别当前帧”，或先在移动跟拍模式标记触地/离地，再点击“提取步态关键帧”。";
+        state.poseFrameTracking
+          ? "正在等待当前帧识别到完整人体；移动时间轴或步进后会继续自动识别。"
+          : "点击“识别当前帧”，或先在移动跟拍模式标记触地/离地，再点击“提取步态关键帧”。";
       ["poseTorsoLean", "poseKneeAngle", "poseHipAngle", "poseElbowAngle"].forEach((key) => {
         els[key].textContent = "--";
       });
@@ -5075,8 +5169,16 @@
     if (!frame) {
       els.poseAngleTable.innerHTML = `
         <div class="pose-angle-empty">
-          <strong>识别姿态关键帧后显示 18 项侧面角度与位置指标</strong>
-          <p>包含支撑腿、摆动腿、躯干与上肢数据；所有角度都使用画面实际宽高比换算，避免视频变形造成角度误差。</p>
+          <strong>${
+            state.poseFrameTracking
+              ? "逐帧跟踪中 · 等待当前帧识别到完整人体"
+              : "识别姿态关键帧后显示 18 项侧面角度与位置指标"
+          }</strong>
+          <p>${
+            state.poseFrameTracking
+              ? "保持人物完整入镜并移动时间轴或逐帧步进；识别成功后会显示骨架、18 项角度与训练建议。"
+              : "包含支撑腿、摆动腿、躯干与上肢数据；所有角度都使用画面实际宽高比换算，避免视频变形造成角度误差。"
+          }</p>
         </div>
       `;
       return;
@@ -5269,8 +5371,12 @@
       els.phaseList.innerHTML = `
         <div class="phase-empty">
           <span class="phase-empty-icon">AI · 33</span>
-          <strong>还没有姿态关键帧</strong>
-          <p>识别当前暂停帧，或先标记触地/离地后提取每步的触地、支撑、离地、腾空和摆动帧。所有识别都在本机完成。</p>
+          <strong>${state.poseFrameTracking ? "逐帧跟踪已开启，等待当前帧人体姿态" : "还没有姿态关键帧"}</strong>
+          <p>${
+            state.poseFrameTracking
+              ? "保持人物全身位于画面内并移动时间轴或步进。当前帧没有检测到完整人体时不会生成角度，避免显示错误数据。"
+              : "识别当前暂停帧，或先标记触地/离地后提取每步的触地、支撑、离地、腾空和摆动帧。所有识别都在本机完成。"
+          }</p>
         </div>
       `;
       return;
@@ -5511,9 +5617,14 @@
     const label = document.createElement("span");
     label.style.left = "0";
     label.style.width = "100%";
-    label.innerHTML = `<i style="background:#5d8ff4"></i>${
-      state.poseFrames.length ? "姿态关键帧（触地 · 支撑 · 离地 · 腾空 · 摆动）" : "尚未提取姿态关键帧"
-    }`;
+    const timelineText = state.poseFrameTracking
+      ? state.livePoseFrame
+        ? `逐帧跟踪中 · ${state.livePoseFrame.label}`
+        : "逐帧跟踪中 · 等待当前帧识别"
+      : state.poseFrames.length
+        ? "姿态关键帧（触地 · 支撑 · 离地 · 腾空 · 摆动）"
+        : "尚未提取姿态关键帧";
+    label.innerHTML = `<i style="background:#5d8ff4"></i>${timelineText}`;
     els.timelineLabels.appendChild(label);
     state.poseFrames.forEach((frame) => {
       const pin = document.createElement("div");
