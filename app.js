@@ -154,6 +154,9 @@
     insightTitle: $("#insightTitle"),
     insightNote: $("#insightNote"),
     insightGrid: $("#insightGrid"),
+    correctionPanel: $("#correctionPanel"),
+    correctionNote: $("#correctionNote"),
+    correctionBody: $("#correctionBody"),
     modelHubPanel: $("#modelHubPanel"),
     saveModelButton: $("#saveModelButton"),
     exportModelsButton: $("#exportModelsButton"),
@@ -232,6 +235,8 @@
     livePoseLastTime: null,
     livePoseRenderAt: 0,
     livePoseWarningShownAt: 0,
+    correctionRenderAt: 0,
+    correctionTimer: null,
     segments: [],
     measureMode: false,
     drawingSegment: null,
@@ -4772,6 +4777,425 @@
     }
   }
 
+  function firstSentence(text) {
+    const source = String(text || "").trim();
+    const match = source.match(/^.*?[。！？]/);
+    return (match?.[0] || source).trim();
+  }
+
+  function splitPracticeSteps(drill) {
+    const cleaned = String(drill || "")
+      .replace(/^下一练[:：]\s*/, "")
+      .replace(/^训练建议[:：]\s*/, "")
+      .trim();
+    if (!cleaned) return [];
+    const parts = cleaned
+      .split(/[；。]\s*/)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 4);
+    return (parts.length ? parts : [cleaned]).slice(0, 3).map((part) => (/[。！？]$/.test(part) ? part : `${part}。`));
+  }
+
+  function poseCorrectionCriterion(issue, ranges) {
+    const title = issue?.title || "";
+    if (/躯干/.test(title)) {
+      return `同一“${ranges.label}”关键帧的躯干前倾回到 ${ranges.torso[0]}–${ranges.torso[1]}°，连续两步不靠塌腰或仰身代偿。`;
+    }
+    if (/肘|摆臂/.test(title)) {
+      return `肘屈回到 ${ranges.elbow[0]}–${ranges.elbow[1]}°，摆臂时肩部保持放松，连续两步角度接近。`;
+    }
+    if (ranges.mode === "air") {
+      if (/前摆膝高度|膝高度/.test(title)) {
+        return `前摆膝高度达到 ${ranges.kneeDrive[0].toFixed(2)} 倍躯干以上，并保持前摆膝领先，而不是只向前踢小腿。`;
+      }
+      if (/脚跟回收/.test(title)) {
+        return `脚跟回收高度达到 ${ranges.heelRecovery[0].toFixed(2)} 倍躯干以上，先完成折叠，再把膝向前送。`;
+      }
+      if (/后方腿|后折|后方/.test(title)) {
+        return `后方腿膝角回到 ${ranges.rearKnee[0]}–${ranges.rearKnee[1]}°，脚跟回收后不明显拖腿。`;
+      }
+      if (/前摆|膝/.test(title)) {
+        return `前摆膝角回到 ${ranges.frontKnee[0]}–${ranges.frontKnee[1]}°，折叠后膝关节能及时向前打开。`;
+      }
+    } else {
+      if (/落地|脚相对膝|支撑脚/.test(title)) {
+        return `“${ranges.label}”阶段的落地偏移回到 ${Math.round(ranges.landing[0] * 100)}%–${Math.round(ranges.landing[1] * 100)}% 躯干长度，并连续两步方向一致。`;
+      }
+      if (/支撑髋|髋折叠|髋角/.test(title)) {
+        return `“${ranges.label}”支撑髋角回到 ${ranges.hip[0]}–${ranges.hip[1]}°，离地时支撑腿能向身体后侧充分伸展。`;
+      }
+      if (/膝/.test(title)) {
+        return `“${ranges.label}”支撑膝角回到 ${ranges.knee[0]}–${ranges.knee[1]}°，触地短促，膝不过度下沉也不锁死。`;
+      }
+    }
+    if (/大腿分离|前后腿分离/.test(title)) {
+      return `大腿分离角回到 ${ranges.split[0]}–${ranges.split[1]}°，前摆膝领先和后方折叠回收能同时出现。`;
+    }
+    return `同一“${ranges.label}”阶段连续两步的关键指标回到参考区间，结构分高于本次且没有出现新的代偿。`;
+  }
+
+  function buildPoseCorrectionPlan() {
+    const frame = selectedPoseFrame();
+    if (!frame) {
+      return {
+        badge: "先把画面拍对",
+        focusTitle: "先取得一个可分析的侧面全身关键帧",
+        why: "当前还没有可用姿态关键帧，所以不能可靠判断应该优先改哪里。先解决取景和识别，再生成动作处方。",
+        cueLabel: "识别时只检查这一句",
+        cueTitle: "侧面、全身入镜、人物尽量大",
+        cueText: "手机保持水平，镜头放在运动员正侧面；头、手、膝、脚都要在画面内。小人物可直接点“识别当前帧”，系统会自动聚焦人物。",
+        drillSteps: [
+          "暂停在人物最清楚的一帧，点击“识别当前帧”。",
+          "如果提示没有完整人体，先检查是否切掉了头或脚，或人物只有一只鞋/半个身体在画面内。",
+          "得到第一个关键帧后，再开启“逐帧跟踪”检查相邻 2–4 帧。",
+        ],
+        integration: "识别成功后优先看最上方的问题；下一次训练只围绕那一个指标做改变，不同时改多个动作。",
+        successCriteria: "至少获得 1 个完整姿态关键帧，结构分与 18 项角度正常显示；逐帧跟踪时相邻帧能更新而不是停留在旧帧。",
+        retest: "用同一机位、同一帧率复拍同一步态阶段，再比较角度是否稳定。",
+        sequence: "固定机位 → 人物全身入镜 → 识别当前帧 → 逐帧复核 2–4 帧",
+        seekTo: state.currentTime,
+        caveat: "二维视频无法替代三维动作捕捉或医学评估；先保证画面可识别，再解读动作。",
+      };
+    }
+
+    const evaluation = evaluatePoseFrame(frame, state.poseFrames);
+    const ranges = poseReferenceRanges(frame.stage);
+    const issue = evaluation.guidance.find((item) => item.type === "ACTION NOTE" && item.severity > 0);
+    const primary = issue || evaluation.guidance[0] || null;
+    const cue = primary?.winter || WINTER_PRINCIPLES.relax;
+    const steps = splitPracticeSteps(primary?.drill);
+    let integration =
+      steps.length > 1
+        ? steps.pop()
+        : "先做 2×15–20 m 放松加速把动作带进跑动；组间休息 90 s，再做 3×15 m，只检查本次优先指标是否复现。";
+    const drillSteps = steps.length
+      ? steps
+      : ["先做 2×15–20 m 技术跑，保持动作质量；每组只关注一个提示词，不追求疲劳。"];
+    const method = issue?.model || primary?.model || "二维姿态与训练迁移";
+    return {
+      badge: issue ? "本次优先改这一个" : "本次保持与巩固",
+      focusTitle: issue ? issue.title : "当前动作结构较均衡，优先提高可复现性",
+      why: issue
+        ? `${firstSentence(issue.text)} 建议先处理这一项，再回头复测其他指标。`
+        : `${evaluation.headline}。本次没有明显偏离参考区间的项目，下一步重点不是“再改更多”，而是确认连续两步都能稳定复现。`,
+      cueLabel: "跑前 / 跑时只说这一句",
+      cueTitle: cue.title,
+      cueText: cue.cue,
+      drillSteps,
+      integration,
+      successCriteria: issue
+        ? poseCorrectionCriterion(issue, ranges)
+        : "连续两步同一阶段的关键指标保持在参考区间，结构分波动控制在约 5 分以内，动作不靠刻意僵硬完成。",
+      retest: `本组课末或下一次训练，用同一机位、同一帧率复拍 2–4 步，重点比较“${ranges.label}”关键帧；连续两步达到标准比单帧完美更可靠。`,
+      sequence: "轻松热身 10–15 分钟 → 分解练习 2–3 组 → 跑动整合 3–4 次 → 同机位复拍同阶段关键帧",
+      seekTo: frame.time,
+      caveat: `依据：${method}；${cue.source}。训练中若出现疼痛、明显不适或动作失控，应停止并请教练或专业人员评估。`,
+    };
+  }
+
+  function buildSpeedCorrectionPlan(a) {
+    const { drivePhase, accelPhase, holdPhase } = a.phaseStats;
+    if (a.warning || a.confidenceLevel === "low" || a.speedLooksUnphysical) {
+      return {
+        badge: "先保证数据可信",
+        focusTitle: "先重新标定和拍摄，再给跑姿下结论",
+        why: a.warning || "当前轨迹或速度峰值不够可靠，按这次数据给训练处方可能把问题改错方向。",
+        cueLabel: "重拍时只检查这一句",
+        cueTitle: "固定机位、完整跑段、无遮挡无跳帧",
+        cueText: "镜头不要跟随运动员移动；起终点线要覆盖实际跑动范围，人物全程留在画面中。",
+        drillSteps: [
+          "重新拖动起终点线，让两条线准确覆盖实际跑动距离。",
+          "回到速度峰值附近逐帧检查，确认是否存在主体丢失、镜头移动或跳帧。",
+          "重新拍摄或重新标定后，再生成训练处方；不要用异常峰值决定技术动作。",
+        ],
+        integration: "标定正确后先重复分析一次同一段视频；只有速度曲线合理时，才把下面的速度或步态建议用于训练。",
+        successCriteria: "峰值速度与加速曲线回到合理范围，起终点线覆盖完整有效跑段，轨迹没有突然跳变。",
+        retest: "使用固定机位和完整起终点重新拍摄，再对比相同距离下的速度曲线。",
+        sequence: "固定机位 → 完整拍摄 → 对齐起终点 → 重新分析 → 再解读训练",
+        seekTo: a.peak?.t ?? 0,
+        caveat: "轨迹估算不等于测力台或激光测速；数据可信度低时，不应强行输出动作结论。",
+      };
+    }
+
+    if (a.retention < 0.9) {
+      const cue = WINTER_PRINCIPLES.speedEndurance;
+      const steps = splitPracticeSteps(cue.drill);
+      return {
+        badge: "本次优先改这一个",
+        focusTitle: "先补末段速度保持",
+        why: `峰值速度约 ${a.peak.speed.toFixed(2)} m/s，末段保留 ${(a.retention * 100).toFixed(0)}%。先练“高速下仍保持放松和节奏”，比单纯追求更大力更有效。`,
+        cueLabel: "进入最后 10–20 m 时只说这一句",
+        cueTitle: cue.title,
+        cueText: cue.cue,
+        drillSteps: steps.length ? steps : ["20 m Gather：提高步频但保持放松，再做 2×30 m 放松保持跑。"],
+        integration: "充分热身后做 2×30 m 行进间跑，前 20 m 建立速度，最后 10 m 只提醒“提膝、快摆臂、跑高、放松”；组间休息 2–3 分钟。",
+        successCriteria: `下一次同距离跑动的末速 / 峰值速度达到 90% 以上（本次 ${(a.retention * 100).toFixed(0)}%），最后 10 m 没有明显耸肩、仰身或步频突然下降。`,
+        retest: "至少隔 48 小时、在完全热身后复测；用固定机位比较峰值速度和最后 10 m 的保持率。",
+        sequence: "热身 → 放松摆臂唤醒 → 20 m Gather → 2×30 m 保持跑 → 间歇 2–3 分钟 → 同机位复测",
+        seekTo: holdPhase?.start ?? a.peak.t,
+        caveat: `${cue.source}。末段速度下降也可能来自疲劳、距离不足或镜头误差，需结合发力感与复测判断。`,
+      };
+    }
+
+    if (a.accelRate < 2.55 || (accelPhase && accelPhase.end - accelPhase.start > a.activeDuration * 0.36)) {
+      const cue = WINTER_PRINCIPLES.rocket;
+      return {
+        badge: "本次优先改这一个",
+        focusTitle: "把更多速度提前建立起来",
+        why: `从启动到达到 90% 峰值速度用了约 ${Math.max(0, accelPhase.end - a.startTime).toFixed(2)} 秒，加速建立还有提升空间。`,
+        cueLabel: "起跑前几步只说这一句",
+        cueTitle: cue.title,
+        cueText: cue.cue,
+        drillSteps: [
+          "2×10 m 墙面支撑或原地前倾启动，保持耳—肩—髋—踝一条线，先练“低、平、快”。",
+          "3×10 m 起跑，前 3 步只关注快速前摆和低腿回收；动作清楚后再延长到 20 m。",
+          "3×20 m 行进间加速，前 10 m 保持紧凑，后 10 m 自然抬高身体。",
+        ],
+        integration: "充分热身后做 3×20 m 行进间加速，组间走回 90–120 s；每次只检验“加速阶段时间是否缩短”，不要同时改多个提示。",
+        successCriteria: `下次同距离跑的加速建立时间比本次缩短，或加速率达到并超过 ${Math.max(2.55, a.accelRate).toFixed(2)} m/s²，同时前几步动作不变形。`,
+        retest: "用相同距离和相同标定复拍，比较达到 90% 峰值速度所需时间以及前 10 m 是否更顺畅。",
+        sequence: "热身 → 前倾启动 2×10 m → 起跑 3×10 m → 加速跑 3×20 m → 走回恢复 → 同机位复测",
+        seekTo: drivePhase?.start ?? a.startTime,
+        caveat: `${cue.source}。起跑建议只有在视频包含起动和前几步时才适用；没有拍到起跑时只把它当作下一次训练实验。`,
+      };
+    }
+
+    const cue = WINTER_PRINCIPLES.individual;
+    return {
+      badge: "本次保持与巩固",
+      focusTitle: "把当前速度结构复制到下一次",
+      why: `本次加速、峰值速度 ${a.peak.speed.toFixed(2)} m/s 与末段保持较均衡。当前最重要的不是大改动作，而是验证这个节奏能否稳定重复。`,
+      cueLabel: "下一次实验只说这一句",
+      cueTitle: cue.title,
+      cueText: cue.cue,
+      drillSteps: [
+        "保留本次跑法作为 A 版本，下一次只改变一个提示词作为 B 版本。",
+        "充分热身后，A、B 两个版本各做 2 次 30 m，并记录计时与动作感受。",
+        "只有既更快、动作又更稳定的版本才保留；不要凭一次主观感觉换技术。",
+      ],
+      integration: "先按本次跑法完成 2×30 m，再用同一个提示词完成 2×30 m；组间休息 2–3 分钟，保持相同起跑方式。",
+      successCriteria: "下一次同距离的峰值速度与末段保持率不下降，连续两次动作节奏接近，没有为了更快而出现明显僵硬或动作散乱。",
+      retest: "一周内用同一机位复测，比较平均速度、峰值速度、保持率和主观放松程度。",
+      sequence: "热身 → 原先跑法 2×30 m → 单一提示词实验 2×30 m → 比较计时与动作 → 保留更稳定版本",
+      seekTo: a.peak.t,
+      caveat: `${cue.source}。速度模式来自轨迹估算；固定机位和准确标定是可信比较的前提。`,
+    };
+  }
+
+  function buildGaitCorrectionPlan(gait) {
+    if (!gait.completeCount) {
+      return {
+        badge: "先得到完整步态",
+        focusTitle: "完成 C → F → C，得到第一组触地与腾空时间",
+        why: "目前还没有完整步态周期，先不要判断动作对错。至少标出一次触地、一次离地、下一次触地。",
+        cueLabel: "逐帧标记时只说这一句",
+        cueTitle: "触地看脚刚承重，离地看脚趾完全离地",
+        cueText: "统一判断口径比追求“完美一帧”更重要；每一步都用相同标准标记。",
+        drillSteps: [
+          "移动到脚刚接触地面的一帧，点击“标记触地（C）”。",
+          "逐帧前进到脚趾完全离开地面的一帧，点击“标记离地（F）”。",
+          "继续向前标记下一次触地（C），即可得到触地、腾空、占比和触空比。",
+        ],
+        integration: "连续标记至少两步完整周期后，再看平均触地时间和波动；只有一步时只把它当作单次样本。",
+        successCriteria: "至少出现一组 C → F → C，页面能显示触地时间、腾空时间、触地占比和触空比。",
+        retest: "用同样帧率和标记口径再看下一次跑动，比较触地时间与腾空时间是否稳定。",
+        sequence: "暂停视频 → 逐帧找到 C → 逐帧找到 F → 再找 C → 查看时间与比值",
+        seekTo: gait.events[0]?.t ?? 0,
+        caveat: "移动跟拍只测时间与比值，不使用画面位移计算跑速。",
+      };
+    }
+
+    if (gait.contactCv === null) {
+      return {
+        badge: "再标一步确认稳定性",
+        focusTitle: "补上第二步，判断触地时间是否稳定",
+        why: "目前只有一个完整周期，可以得到时间值，但还不能判断波动。",
+        cueLabel: "补充标记时只说这一句",
+        cueTitle: "保持同一触地与离地口径",
+        cueText: "第二步继续按“刚承重”和“完全离地”标记，不要中途改变标准。",
+        drillSteps: ["补标下一次触地(C)。", "再补一次离地(F)和下一次触地(C)。", "比较两步的触地时间差，而不是只看平均值。"],
+        integration: "完成至少两个周期后，再判断是否需要练短触地或稳定节奏。",
+        successCriteria: "至少两个完整周期，触地时间变异系数（CV）可计算；若 CV ≤ 8%，说明两次触地节奏较一致。",
+        retest: "再拍一段 2–4 个完整步的侧面视频，使用同一帧率和标记口径复测。",
+        sequence: "补齐 C → F → C → 再补一个完整周期 → 比较触地时间",
+        seekTo: gait.events[gait.events.length - 1]?.t ?? 0,
+        caveat: "只测时间结构，不凭单步时间直接判断技术好坏。",
+      };
+    }
+
+    if (gait.contactCv > 0.08) {
+      const cue = WINTER_PRINCIPLES.spring;
+      return {
+        badge: "本次优先改这一个",
+        focusTitle: "先让每一步的触地节奏更稳定",
+        why: `完整触地时间变异系数约 ${(gait.contactCv * 100).toFixed(1)}%，不同步之间波动较大。先排除标记口径差异，再练稳定的落地与快速回弹。`,
+        cueLabel: "练节奏时只说这一句",
+        cueTitle: "轻落地、快回弹、保持同样节奏",
+        cueText: cue.cue,
+        drillSteps: [
+          "先回看波动最大的两步，确认“触地/离地”标记是否采用同一口径。",
+          "3×10 次 Pogo/Bounce：前脚掌落地、短触地，不追求跳高。",
+          "3×20 m A-skip 或轻快节奏跑，要求每一步声音和节奏接近。",
+        ],
+        integration: "充分热身后做 3×20 m 节奏跑，组间走回；每组只追求步步一致，不追求力竭。",
+        successCriteria: `下一次同口径标记的触地时间变异系数降到 8% 以下（本次 ${(gait.contactCv * 100).toFixed(1)}%），且没有靠改标记标准“变稳定”。`,
+        retest: "用同帧率、同角度再拍 2–4 个完整周期，重新逐帧标记并比较 CV。",
+        sequence: "复核原先标记 → Pogo/Bounce 2–3 组 → 节奏跑 3×20 m → 同口径复测",
+        seekTo: gait.completeEntries[0].contactStart,
+        caveat: `${cue.source}。移动跟拍只反映时间结构；若波动来自镜头或标记口径，应先修正数据。`,
+      };
+    }
+
+    if (gait.averageFlight < 0.08 || gait.averageContact > 0.16) {
+      const cue = WINTER_PRINCIPLES.spring;
+      return {
+        badge: "本次做一次训练实验",
+        focusTitle: "试验“更短触地、更快回弹”",
+        why: `平均触地 ${formatPreciseSeconds(gait.averageContact)} s、腾空 ${formatPreciseSeconds(gait.averageFlight)} s。时间本身没有统一好坏标准，但可以作为一次对照实验：看更短触地能否保持节奏并改善动作。`,
+        cueLabel: "实验时只说这一句",
+        cueTitle: cue.title,
+        cueText: cue.cue,
+        drillSteps: [
+          "先做 3×10 次双脚 Pogo Hops，强调前脚掌、短触地和膝不过度下沉。",
+          "做 2×20 m A-skip，保持高膝与快速回弹，脚落地后马上离地。",
+          "最后做 3×20 m 轻快节奏跑，动作质量下降就停止，不把疲劳动作带进去。",
+        ],
+        integration: "实验当天在其他训练前完成，充分热身后做 3×20 m，组间充分恢复；不要同时改动跑姿和训练量。",
+        successCriteria: "复测时平均触地时间比本次缩短，或腾空时间在触地节奏稳定的前提下增加；同时触地时间 CV ≤ 8%，动作不僵硬。",
+        retest: "3–7 天后用同一机位、同一帧率复拍相同跑速段，并使用相同标记口径。",
+        sequence: "热身 → Pogo 3×10 → A-skip 2×20 m → 节奏跑 3×20 m → 恢复 → 同口径复测",
+        seekTo: gait.completeEntries[0].contactStart,
+        caveat: `${cue.source}。触地和腾空时间受速度、镜头与标注帧影响，这里只作为训练实验，不是统一技术标准。`,
+      };
+    }
+
+    const cue = WINTER_PRINCIPLES.relax;
+    return {
+      badge: "本次保持与巩固",
+      focusTitle: "保持稳定触地节奏，把放松带进下一组",
+      why: `平均触地 ${formatPreciseSeconds(gait.averageContact)} s、腾空 ${formatPreciseSeconds(gait.averageFlight)} s，触地时间 CV 约 ${(gait.contactCv * 100).toFixed(1)}%，当前时间结构较稳定。`,
+      cueLabel: "下一次跑动只说这一句",
+      cueTitle: cue.title,
+      cueText: cue.cue,
+      drillSteps: [
+        "保留当前节奏作为基准，不为了“更标准”刻意缩短或延长触地。",
+        "下一次只实验一个提示词：放松下颌与双手、保持快摆臂。",
+        "比较计时、动作观感和触地时间是否仍稳定。",
+      ],
+      integration: "充分热身后做 3×20–30 m 放松加速跑，保持相同节奏；每次跑完记录主观用力与动作稳定性。",
+      successCriteria: "下一次触地时间 CV 保持在 8% 以内，平均触地与腾空时间不无故大幅波动，同时跑动更放松、节奏更稳定。",
+      retest: "一周内用同样帧率和角度复测 2–4 个完整步，比较触地、腾空和变异系数。",
+      sequence: "热身 → 保持原节奏 → 单一放松提示实验 → 同口径复测 → 保留更稳定版本",
+      seekTo: gait.completeEntries[0].contactStart,
+      caveat: `${cue.source}。移动跟拍只用于时间复盘，不替代测力台、高速摄像或医学评估。`,
+    };
+  }
+
+  function getCorrectionPlan() {
+    if (!state.analysis) return null;
+    if (state.analysisMode === "gait") return buildGaitCorrectionPlan(computeGaitMetrics());
+    if (state.analysisMode === "pose") return buildPoseCorrectionPlan();
+    return buildSpeedCorrectionPlan(state.analysis);
+  }
+
+  function renderCorrectionPlan() {
+    if (!els.correctionBody) return;
+    if (
+      state.analysisMode === "pose" &&
+      state.poseFrameTracking &&
+      performance.now() - state.correctionRenderAt < 320
+    ) {
+      window.clearTimeout(state.correctionTimer);
+      state.correctionTimer = window.setTimeout(renderCorrectionPlan, 320);
+      return;
+    }
+    state.correctionRenderAt = performance.now();
+    const plan = getCorrectionPlan();
+    if (!plan) {
+      els.correctionBody.innerHTML = "";
+      return;
+    }
+    els.correctionNote.textContent = plan.badge;
+    const stepsHtml = plan.drillSteps
+      .map((step, index) => `<li><b>${index + 1}</b><span>${escapeHtml(step)}</span></li>`)
+      .join("");
+    els.correctionBody.innerHTML = `
+      <div class="correction-lead">
+        <div class="correction-lead-copy">
+          <span class="correction-priority">${escapeHtml(plan.badge)}</span>
+          <h3>${escapeHtml(plan.focusTitle)}</h3>
+          <p>${escapeHtml(plan.why)}</p>
+        </div>
+        <div class="correction-cue">
+          <small>${escapeHtml(plan.cueLabel)}</small>
+          <strong>${escapeHtml(plan.cueTitle)}</strong>
+          <p>${escapeHtml(plan.cueText)}</p>
+        </div>
+      </div>
+      <div class="correction-grid">
+        <article class="correction-card">
+          <div class="correction-card-head"><b>01</b><span>先练分解</span></div>
+          <h4>先把正确动作做清楚</h4>
+          <ol class="correction-steps">${stepsHtml}</ol>
+        </article>
+        <article class="correction-card">
+          <div class="correction-card-head"><b>02</b><span>再放回跑动</span></div>
+          <h4>把提示词带进真实跑姿</h4>
+          <p>${escapeHtml(plan.integration)}</p>
+        </article>
+        <article class="correction-card">
+          <div class="correction-card-head"><b>03</b><span>怎样算改好</span></div>
+          <h4>用复测结果判断，而不是凭感觉</h4>
+          <p>${escapeHtml(plan.successCriteria)}</p>
+          <small>${escapeHtml(plan.retest)}</small>
+        </article>
+      </div>
+      <div class="correction-sequence">
+        <strong>下一次训练顺序</strong>
+        <p>${escapeHtml(plan.sequence)}</p>
+        ${
+          Number.isFinite(plan.seekTo)
+            ? `<button type="button" data-seek="${Number(plan.seekTo)}" data-calibrate="false">回看对应时刻</button>`
+            : ""
+        }
+      </div>
+      <p class="correction-caveat">${escapeHtml(plan.caveat)}</p>
+    `;
+  }
+
+  function buildCorrectionReportHtml(plan) {
+    if (!plan) return "";
+    const steps = plan.drillSteps.map((step, index) => `<li style="margin:5px 0"><b>${index + 1}.</b> ${escapeHtml(step)}</li>`).join("");
+    return `<h2 class="section">怎么改 · 本次矫正方案</h2>
+      <section style="padding:18px;border:1px solid #dedcd4;border-radius:16px;background:#f7f5ef">
+        <span style="display:inline-block;padding:4px 9px;border-radius:999px;background:#c9ff4a;color:#131811;font-size:9px;font-weight:800">${escapeHtml(plan.badge)}</span>
+        <h3 style="margin:10px 0 5px;font-size:20px;line-height:1.35">${escapeHtml(plan.focusTitle)}</h3>
+        <p style="margin:0;color:#666d63;font-size:11px">${escapeHtml(plan.why)}</p>
+        <div style="margin:14px 0;padding:14px 15px;border-radius:13px;background:#131811;color:#fff">
+          <span style="display:block;color:#c9ff4a;font-size:9px;font-weight:800">${escapeHtml(plan.cueLabel)}</span>
+          <strong style="display:block;margin-top:5px;font-size:15px">${escapeHtml(plan.cueTitle)}</strong>
+          <p style="margin:6px 0 0;color:rgba(255,255,255,.68);font-size:11px">${escapeHtml(plan.cueText)}</p>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px">
+          <article style="padding:14px;border:1px solid #dedcd4;border-radius:13px;background:#fff">
+            <b style="color:#406523;font-size:10px">01 · 先练分解</b>
+            <ol style="margin:8px 0 0;padding-left:18px;color:#5f665d;font-size:10px;line-height:1.65">${steps}</ol>
+          </article>
+          <article style="padding:14px;border:1px solid #dedcd4;border-radius:13px;background:#fff">
+            <b style="color:#406523;font-size:10px">02 · 再放回跑动</b>
+            <p style="margin:8px 0 0;color:#5f665d;font-size:10px;line-height:1.65">${escapeHtml(plan.integration)}</p>
+          </article>
+          <article style="padding:14px;border:1px solid #dedcd4;border-radius:13px;background:#fff">
+            <b style="color:#406523;font-size:10px">03 · 怎样算改好</b>
+            <p style="margin:8px 0 0;color:#5f665d;font-size:10px;line-height:1.65">${escapeHtml(plan.successCriteria)}</p>
+            <small style="display:block;margin-top:7px;color:#7a8077;font-size:9px;line-height:1.55">${escapeHtml(plan.retest)}</small>
+          </article>
+        </div>
+        <p style="margin:12px 0 0;padding:10px 12px;border:1px solid #dedcd4;border-radius:11px;background:#fff;color:#555d53;font-size:10px"><b>下一次训练顺序：</b>${escapeHtml(plan.sequence)}</p>
+        <p style="margin:10px 0 0;color:#7a8077;font-size:9px">${escapeHtml(plan.caveat)}</p>
+      </section>`;
+  }
+
   /* -----------------------------------------------------------------------
      工作台渲染
   ----------------------------------------------------------------------- */
@@ -4920,6 +5344,7 @@
       renderPhases();
       renderInsights();
     }
+    renderCorrectionPlan();
     renderChart();
     updatePlayheadUI();
     drawOverlay();
@@ -7722,6 +8147,7 @@
           : ""
       }</article>`)
       .join("");
+    const correctionHtml = buildCorrectionReportHtml(buildGaitCorrectionPlan(gait));
     const html = `<!doctype html>
       <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>疾线步态分析报告 · ${escapeHtml(title)}</title>
       <style>
@@ -7734,6 +8160,7 @@
       <h2 class="section">触地与腾空时序</h2><div class="chart">${chartSvg}</div>
       <h2 class="section">逐步计时</h2><div class="table-wrap"><table><thead><tr><th>步骤</th><th>触地时刻</th><th>触地时间</th><th>腾空时间</th><th>触地占比</th><th>触空比</th></tr></thead><tbody>${rows}</tbody></table></div>
       <h2 class="section">步态解读</h2><section class="insights">${insights}</section>
+      ${correctionHtml}
       <p class="note">说明：触地时间从脚部首次接触地面计至完全离地，腾空时间从离地计至下一次触地。结果受视频帧率与人工逐帧标注口径影响，仅用于训练复盘，不等同于测力台、压力鞋垫或高速摄像运动捕捉系统。</p></main>
       <footer><span>疾线 STRIDELAB</span><span>移动跟拍 · 只测步态时间与比值</span></footer></div></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -7780,6 +8207,7 @@
           )
           .join("")
       : "<article><h3>尚未识别姿态关键帧</h3><p>请在网页的姿态角度分析模式中识别当前帧或提取步态关键帧。</p></article>";
+    const correctionHtml = buildCorrectionReportHtml(buildPoseCorrectionPlan());
     const frameRows = state.poseFrames.length
       ? state.poseFrames
           .map((item) => {
@@ -7856,6 +8284,7 @@
       ${reportMetricsHtml}
       ${measurementHtml}
       <h2 class="section">动作解读与训练建议</h2><section class="insights">${guidanceHtml}</section>
+      ${correctionHtml}
       <h2 class="section">姿态关键帧数据</h2><div class="table-wrap"><table><thead><tr><th>关键帧</th><th>时刻</th><th>阶段</th><th>阶段专属指标</th><th>结构分</th></tr></thead><tbody>${frameRows}</tbody></table></div>
       <h2 class="section">主要参考文献与模型说明</h2>
       <ol class="refs">
@@ -7920,6 +8349,7 @@
         }</article>`,
       )
       .join("");
+    const correctionHtml = buildCorrectionReportHtml(buildSpeedCorrectionPlan(a));
     const generatedAt = new Date().toLocaleString("zh-CN", { hour12: false });
     const html = `<!doctype html>
       <html lang="zh-CN">
@@ -7965,6 +8395,7 @@
             <div class="table-wrap"><table><thead><tr><th>阶段</th><th>时间范围</th><th>用时</th><th>说明</th></tr></thead><tbody>${phaseRows}</tbody></table></div>
             <h2 class="section">训练解读</h2>
             <section class="insights">${insightHtml}</section>
+            ${correctionHtml}
             <p class="note">说明：${a.isDemo ? "本报告使用模拟示例数据，仅用于展示分析流程。" : "本报告由二维视频轨迹、画面周期与手动标定距离估算生成。"} 评分依据本次视频内的速度、加速与保持表现计算，仅作训练参考，不等同于实验室测力、动作捕捉或正式电子计时。</p>
           </main>
           <footer><span>疾线 STRIDELAB</span><span>把 6 秒，拆成每个胜负瞬间</span></footer>
@@ -8310,6 +8741,26 @@
         if (state.analysisMode === "pose") {
           const match = state.poseFrames.find((frame) => Math.abs(frame.time - targetTime) < 0.025);
           if (match) {
+            state.poseSelectedId = match.id;
+            renderWorkspace();
+          }
+        }
+        seekTo(targetTime);
+      }
+    });
+    els.correctionBody.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-seek], button[data-calibrate]");
+      if (!button) return;
+      if (button.dataset.calibrate === "true") {
+        setCalibrationMode(true);
+        return;
+      }
+      if (button.dataset.seek !== "") {
+        pausePlayback();
+        const targetTime = Number(button.dataset.seek);
+        if (state.analysisMode === "pose") {
+          const match = state.poseFrames.find((frame) => Math.abs(frame.time - targetTime) < 0.025);
+          if (match && !state.poseFrameTracking) {
             state.poseSelectedId = match.id;
             renderWorkspace();
           }

@@ -10,8 +10,8 @@
     <meta name="theme-color" content="#f3f1e9" />
     <title>疾线 StrideLab · 短跑视频分析</title>
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="styles.css" />
-    <script src="app.js?v=20261224-pose-focus" defer></script>
+    <link rel="stylesheet" href="styles.css?v=20261224-plan" />
+    <script src="app.js?v=20261224-plan" defer></script>
   </head>
   <body>
     <div class="grain" aria-hidden="true"></div>
@@ -779,6 +779,17 @@
               <span class="insight-note" id="insightNote">按影响优先级排序</span>
             </div>
             <div class="insight-grid" id="insightGrid"></div>
+          </section>
+
+          <section class="panel correction-panel" id="correctionPanel">
+            <div class="panel-head">
+              <div>
+                <span class="panel-kicker">ACTION PLAN</span>
+                <h2>怎么改 · 本次矫正方案</h2>
+              </div>
+              <span class="insight-note" id="correctionNote">按当前数据生成</span>
+            </div>
+            <div class="correction-body" id="correctionBody"></div>
           </section>
 
           <section class="panel model-hub-panel" id="modelHubPanel">
