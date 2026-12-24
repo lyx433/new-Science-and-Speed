@@ -3333,7 +3333,18 @@
 
   let poseFrameSeq = 0;
 
-  function buildPoseFrame({ time, label, shortLabel, stage, stepIndex, landmarks, imageWidth, imageHeight, source }) {
+  function buildPoseFrame({
+    time,
+    label,
+    shortLabel,
+    stage,
+    stepIndex,
+    landmarks,
+    imageWidth,
+    imageHeight,
+    source,
+    cropLabel = "full",
+  }) {
     const angles = computePoseAngles(landmarks, imageWidth, imageHeight, stage);
     if (!angles) return null;
     return {
@@ -3347,6 +3358,7 @@
       imageWidth,
       imageHeight,
       source,
+      cropLabel,
       angles,
       createdAt: Date.now(),
     };
@@ -3497,6 +3509,135 @@
     return specs;
   }
 
+  function getVisiblePoseCrop() {
+    if (state.videoZoom <= 1.02 || !state.analysis) return null;
+    const canvasRect = els.overlayCanvas.getBoundingClientRect();
+    if (!canvasRect.width || !canvasRect.height) return null;
+    const videoRatio = (state.analysis.width || 16) / Math.max(1, state.analysis.height || 9);
+    const boxRatio = canvasRect.width / canvasRect.height;
+    let base;
+    if (videoRatio > boxRatio) {
+      const height = canvasRect.width / videoRatio;
+      base = { x: 0, y: (canvasRect.height - height) * 0.5, width: canvasRect.width, height };
+    } else {
+      const width = canvasRect.height * videoRatio;
+      base = { x: (canvasRect.width - width) * 0.5, y: 0, width, height: canvasRect.height };
+    }
+    const zoom = state.videoZoom;
+    const worldLeft = -state.videoPanX / zoom;
+    const worldRight = (canvasRect.width - state.videoPanX) / zoom;
+    const worldTop = -state.videoPanY / zoom;
+    const worldBottom = (canvasRect.height - state.videoPanY) / zoom;
+    const x0 = clamp((worldLeft - base.x) / base.width, 0, 1);
+    const x1 = clamp((worldRight - base.x) / base.width, 0, 1);
+    const y0 = clamp((worldTop - base.y) / base.height, 0, 1);
+    const y1 = clamp((worldBottom - base.y) / base.height, 0, 1);
+    if (x1 - x0 < 0.12 || y1 - y0 < 0.12 || (x1 - x0 > 0.96 && y1 - y0 > 0.96)) return null;
+    return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+  }
+
+  function estimatePoseSubjectX(time) {
+    const analysis = state.analysis;
+    if (!analysis?.samples?.length) return 0.5;
+    const canonical = interpolateSample(analysis.samples, time, "fx");
+    const actual = analysis.calibration
+      ? canonicalToActualX(clamp(canonical, 0, 1), analysis.calibration)
+      : canonical;
+    return clamp(actual, 0.08, 0.92);
+  }
+
+  function estimatePoseSubjectY(time) {
+    const analysis = state.analysis;
+    if (!analysis?.samples?.length) return 0.55;
+    return clamp(interpolateSample(analysis.samples, time, "y"), 0.18, 0.82);
+  }
+
+  function getPoseDetectionCrops(width, height, time) {
+    const crops = [];
+    const pushCrop = (crop, label) => {
+      if (!crop || crop.width < 0.12 || crop.height < 0.12) return;
+      const normalized = {
+        x: clamp(crop.x, 0, 1),
+        y: clamp(crop.y, 0, 1),
+        width: clamp(crop.width, 0.12, 1),
+        height: clamp(crop.height, 0.12, 1),
+        label,
+      };
+      normalized.width = Math.min(normalized.width, 1 - normalized.x);
+      normalized.height = Math.min(normalized.height, 1 - normalized.y);
+      if (normalized.width < 0.12 || normalized.height < 0.12) return;
+      const duplicate = crops.some(
+        (item) =>
+          Math.abs(item.x - normalized.x) < 0.025 &&
+          Math.abs(item.y - normalized.y) < 0.025 &&
+          Math.abs(item.width - normalized.width) < 0.025 &&
+          Math.abs(item.height - normalized.height) < 0.025,
+      );
+      if (!duplicate) crops.push(normalized);
+    };
+
+    pushCrop(getVisiblePoseCrop(), "viewport");
+    if (width >= height) {
+      // 横向视频里人物通常只占很小宽度：围绕运动员裁成近方形。
+      const subjectX = estimatePoseSubjectX(time);
+      const subjectY = estimatePoseSubjectY(time);
+      const placeSquare = (centerX, centerY, side, label) => {
+        const pixelX = clamp(centerX * width - side * 0.5, 0, width - side);
+        const pixelY = clamp(centerY * height - side * 0.5, 0, height - side);
+        pushCrop({ x: pixelX / width, y: pixelY / height, width: side / width, height: side / height }, label);
+      };
+      const tightSide = Math.min(width, height * 0.68);
+      const wideSide = Math.min(width, height * 0.92);
+      placeSquare(subjectX, subjectY, tightSide, "subject-tight");
+      placeSquare(subjectX, 0.5, wideSide, "subject-wide");
+      if (Math.abs(subjectX - 0.5) > 0.08) placeSquare(0.5, 0.5, wideSide, "center");
+    } else {
+      // 竖向视频中人物通常已经较大，轻量裁掉边缘即可。
+      pushCrop({ x: 0.08, y: 0.04, width: 0.84, height: 0.92 }, "center");
+    }
+    return crops;
+  }
+
+  function detectPoseInVideoFrame(runtime, video, time, { maxCrops = 4 } = {}) {
+    const width = video.videoWidth || 1280;
+    const height = video.videoHeight || 720;
+    const attempts = [
+      { x: 0, y: 0, width: 1, height: 1, label: "full" },
+      ...getPoseDetectionCrops(width, height, time).slice(0, Math.max(0, maxCrops)),
+    ];
+    for (const crop of attempts) {
+      const sx = Math.round(clamp(crop.x, 0, 1) * width);
+      const sy = Math.round(clamp(crop.y, 0, 1) * height);
+      const sw = Math.max(2, Math.min(width - sx, Math.round(crop.width * width)));
+      const sh = Math.max(2, Math.min(height - sy, Math.round(crop.height * height)));
+      const scale = Math.min(1, 960 / Math.max(sw, sh));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(2, Math.round(sw * scale));
+      canvas.height = Math.max(2, Math.round(sh * scale));
+      try {
+        canvas.getContext("2d").drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+        const result = runtime.landmarker.detect(canvas);
+        const raw = result.landmarks?.[0];
+        if (!raw || raw.length < 33) continue;
+        return {
+          landmarks: raw.map((landmark) => ({
+            x: clamp((sx + landmark.x * sw) / width, 0, 1),
+            y: clamp((sy + landmark.y * sh) / height, 0, 1),
+            z: (landmark.z || 0) * (sw / width),
+            visibility: landmark.visibility ?? 1,
+            presence: landmark.presence ?? 1,
+          })),
+          imageWidth: width,
+          imageHeight: height,
+          cropLabel: crop.label,
+        };
+      } catch {
+        // 当前取景失败时继续尝试下一种裁剪区域。
+      }
+    }
+    return null;
+  }
+
   function extractPoseFromVideoFrame(time, runtime, runId, progress, statusText) {
     return new Promise((resolve, reject) => {
       if (runId !== state.poseRunId) {
@@ -3515,29 +3656,11 @@
           await new Promise((done) => window.setTimeout(done, 28));
           if (runId !== state.poseRunId) throw new Error("姿态识别已取消");
           progress(statusText);
-          const width = video.videoWidth || 1280;
-          const height = video.videoHeight || 720;
-          const canvas = document.createElement("canvas");
-          const scale = Math.min(1, 960 / width);
-          canvas.width = Math.max(2, Math.round(width * scale));
-          canvas.height = Math.max(2, Math.round(height * scale));
-          canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-          const result = runtime.landmarker.detect(canvas);
-          const raw = result.landmarks?.[0];
-          if (!raw || raw.length < 33) {
-            throw new Error("这一帧没有识别到完整人体。请把人物放大、保持侧面全身入镜后再试。");
+          const detection = detectPoseInVideoFrame(runtime, video, time);
+          if (!detection) {
+            throw new Error("这一帧没有识别到完整人体。系统已自动尝试人物聚焦，请保持侧面全身入镜后再试。");
           }
-          resolve({
-            landmarks: raw.map((landmark) => ({
-              x: landmark.x,
-              y: landmark.y,
-              z: landmark.z || 0,
-              visibility: landmark.visibility ?? 1,
-              presence: landmark.presence ?? 1,
-            })),
-            imageWidth: width,
-            imageHeight: height,
-          });
+          resolve(detection);
         } catch (error) {
           reject(error);
         }
@@ -3805,18 +3928,14 @@
         state.livePoseTimer = window.setTimeout(() => runLivePoseAt(requestId, requestedTime), 45);
         return;
       }
-      const width = video.videoWidth || 1280;
-      const height = video.videoHeight || 720;
-      const canvas = document.createElement("canvas");
-      const scale = Math.min(1, 960 / width);
-      canvas.width = Math.max(2, Math.round(width * scale));
-      canvas.height = Math.max(2, Math.round(height * scale));
-      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-      const result = runtime.landmarker.detect(canvas);
-      const raw = result.landmarks?.[0];
-      if (!raw || raw.length < 33 || requestId !== state.livePoseRequestId) {
+      const detection = detectPoseInVideoFrame(runtime, video, state.currentTime, { maxCrops: 3 });
+      const landmarks = detection?.landmarks;
+      if (!landmarks || landmarks.length < 33 || requestId !== state.livePoseRequestId) {
         if (requestId === state.livePoseRequestId && state.poseFrameTracking) {
-          if (state.livePoseFrame && Math.abs((state.livePoseFrame.time || 0) - state.currentTime) > 0.2) {
+          const staleThreshold = state.playing
+            ? Math.max(0.22, 4 / Math.max(1, state.fps || 30))
+            : Math.max(0.04, 0.75 / Math.max(1, state.fps || 30));
+          if (state.livePoseFrame && Math.abs((state.livePoseFrame.time || 0) - state.currentTime) > staleThreshold) {
             state.livePoseFrame = null;
             state.livePoseRawAngles = null;
             state.livePoseLastTime = null;
@@ -3831,13 +3950,6 @@
         return;
       }
       const liveStage = inferPoseStageAtTime(state.currentTime);
-      const landmarks = raw.map((landmark) => ({
-        x: landmark.x,
-        y: landmark.y,
-        z: landmark.z || 0,
-        visibility: landmark.visibility ?? 1,
-        presence: landmark.presence ?? 1,
-      }));
       const rawFrame = buildPoseFrame({
         time: state.currentTime,
         label: `实时帧 · ${liveStage.label}`,
@@ -3845,9 +3957,10 @@
         stage: liveStage.stage,
         stepIndex: liveStage.stepIndex,
         landmarks,
-        imageWidth: width,
-        imageHeight: height,
+        imageWidth: detection.imageWidth,
+        imageHeight: detection.imageHeight,
         source: "live",
+        cropLabel: detection.cropLabel,
       });
       if (!rawFrame) return;
       rawFrame.angles = smoothLivePoseAngles(
@@ -3945,7 +4058,7 @@
       mode === "gait"
         ? "已切换到移动跟拍步态模式：利用 C / F 逐帧标记触地与离地"
         : mode === "pose"
-          ? "已切换到姿态角度分析：骨架叠加、关节角与训练建议"
+          ? "已切换到姿态角度分析：小人物会自动聚焦识别，并显示骨架、关节角与训练建议"
           : "已切换到固定机位测速模式：请用真实距离对齐起终点线",
     );
   }
@@ -5121,16 +5234,17 @@
     const angles = frame.angles;
     const ranges = poseReferenceRanges(frame.stage);
     const isAir = ranges.mode === "air";
+    const focusSuffix = frame.cropLabel && frame.cropLabel !== "full" ? " · 自动聚焦" : "";
     els.poseRingValue.style.strokeDashoffset = String(320.44 * (1 - evaluation.score / 100));
     els.poseScoreValue.textContent = String(evaluation.score);
     els.poseSourceLabel.textContent =
       frame.source === "live"
-        ? `${frame.label} · ${formatClock(frame.time)} s`
+        ? `${frame.label} · ${formatClock(frame.time)} s${focusSuffix}`
         : frame.source === "demo"
         ? `模拟姿态帧 · ${frame.label}`
         : frame.stage === "manual"
-          ? frame.label
-          : `${frame.label} · ${formatPreciseSeconds(frame.time)} s`;
+          ? `${frame.label}${focusSuffix}`
+          : `${frame.label} · ${formatPreciseSeconds(frame.time)} s${focusSuffix}`;
     els.poseHeadline.textContent = evaluation.headline;
     els.poseDescription.textContent = evaluation.description;
 
