@@ -10,8 +10,8 @@
     <meta name="theme-color" content="#f3f1e9" />
     <title>疾线 StrideLab · 短跑视频分析</title>
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="styles.css?v=20261224-plan" />
-    <script src="app.js?v=20261224-spoken-concepts" defer></script>
+    <link rel="stylesheet" href="styles.css?v=20261224-bolt-joint" />
+    <script src="app.js?v=20261224-bolt-joint" defer></script>
   </head>
   <body>
     <div class="grain" aria-hidden="true"></div>
@@ -790,6 +790,28 @@
               <span class="insight-note" id="correctionNote">按当前数据生成</span>
             </div>
             <div class="correction-body" id="correctionBody"></div>
+          </section>
+
+          <section class="panel benchmark-panel" id="benchmarkPanel">
+            <div class="panel-head">
+              <div>
+                <span class="panel-kicker">TECHNIQUE MATCH</span>
+                <h2>动作技术特点匹配</h2>
+              </div>
+              <span class="insight-note" id="benchmarkNote">阶段关节角 · 技术特点 · 发力方式</span>
+            </div>
+            <div class="benchmark-controls">
+              <div class="benchmark-control-group">
+                <span>对照技术模型</span>
+                <div class="benchmark-tabs" id="benchmarkRegionTabs" role="group" aria-label="比较区域">
+                  <button type="button" data-benchmark-region="world" class="is-active" aria-pressed="true">世界·博尔特实测</button>
+                  <button type="button" data-benchmark-region="asia" aria-pressed="false">亚洲</button>
+                  <button type="button" data-benchmark-region="china" aria-pressed="false">中国</button>
+                  <button type="button" data-benchmark-region="jiangsu" aria-pressed="false">江苏姚俊组</button>
+                </div>
+              </div>
+            </div>
+            <div class="benchmark-body" id="benchmarkBody"></div>
           </section>
 
           <section class="panel model-hub-panel" id="modelHubPanel">

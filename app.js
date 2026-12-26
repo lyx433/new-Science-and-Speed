@@ -157,6 +157,10 @@
     correctionPanel: $("#correctionPanel"),
     correctionNote: $("#correctionNote"),
     correctionBody: $("#correctionBody"),
+    benchmarkPanel: $("#benchmarkPanel"),
+    benchmarkNote: $("#benchmarkNote"),
+    benchmarkRegionTabs: $("#benchmarkRegionTabs"),
+    benchmarkBody: $("#benchmarkBody"),
     modelHubPanel: $("#modelHubPanel"),
     saveModelButton: $("#saveModelButton"),
     exportModelsButton: $("#exportModelsButton"),
@@ -237,6 +241,7 @@
     livePoseWarningShownAt: 0,
     correctionRenderAt: 0,
     correctionTimer: null,
+    benchmarkRegion: "world",
     segments: [],
     measureMode: false,
     drawingSegment: null,
@@ -2663,20 +2668,31 @@
   function computePoseAngles(landmarks, imageWidth, imageHeight, stage = "manual") {
     if (!landmarks || landmarks.length < 33) return null;
     const aspect = (imageWidth || 16) / (imageHeight || 9);
-    const points = landmarks.map((landmark) => ({
-      x: landmark.x * aspect,
-      y: landmark.y,
-      v: landmark.visibility ?? 1,
-      rawX: landmark.x,
-      rawY: landmark.y,
-    }));
+    const points = landmarks.map((landmark) => {
+      const visibility = clamp(Number(landmark.visibility ?? 1), 0, 1);
+      const presence = clamp(Number(landmark.presence ?? 1), 0, 1);
+      return {
+        x: landmark.x * aspect,
+        y: landmark.y,
+        v: Math.min(visibility, presence),
+        visibility,
+        presence,
+        rawX: landmark.x,
+        rawY: landmark.y,
+      };
+    });
     const sideIndices = {
       left: { shoulder: 11, elbow: 13, wrist: 15, hip: 23, knee: 25, ankle: 27, heel: 29, foot: 31 },
       right: { shoulder: 12, elbow: 14, wrist: 16, hip: 24, knee: 26, ankle: 28, heel: 30, foot: 32 },
     };
     const sideVisibility = (side) => {
       const indices = sideIndices[side];
-      return (points[indices.hip].v + points[indices.knee].v + points[indices.ankle].v + points[indices.foot].v) / 4;
+      return (
+        points[indices.hip].v * 0.22 +
+        points[indices.knee].v * 0.28 +
+        points[indices.ankle].v * 0.28 +
+        points[indices.foot].v * 0.22
+      );
     };
     const leftVis = sideVisibility("left");
     const rightVis = sideVisibility("right");
@@ -2728,21 +2744,45 @@
 
     const elbowBySide = { left: null, right: null };
     const shoulderBySide = { left: null, right: null };
+    const elbowRelBySide = { left: 0, right: 0 };
+    const shoulderRelBySide = { left: 0, right: 0 };
+    const jointReliability = (a, b, c) => a.v * 0.3 + b.v * 0.4 + c.v * 0.3;
     ["left", "right"].forEach((side) => {
       const indices = sideIndices[side];
       if (points[indices.elbow].v > 0.25 && points[indices.wrist].v > 0.2) {
         elbowBySide[side] = angleAtLandmarks(points[indices.shoulder], points[indices.elbow], points[indices.wrist]);
+        elbowRelBySide[side] = jointReliability(
+          points[indices.shoulder],
+          points[indices.elbow],
+          points[indices.wrist],
+        );
       }
       if (points[indices.shoulder].v > 0.25 && points[indices.elbow].v > 0.2) {
         shoulderBySide[side] = angleAtLandmarks(points[indices.hip], points[indices.shoulder], points[indices.elbow]);
+        shoulderRelBySide[side] = jointReliability(
+          points[indices.hip],
+          points[indices.shoulder],
+          points[indices.elbow],
+        );
       }
     });
-    const meanOfVisible = (values) => {
-      const visible = Object.values(values).filter((value) => value !== null && Number.isFinite(value));
-      return visible.length ? visible.reduce((sum, value) => sum + value, 0) / visible.length : null;
+    const meanOfVisible = (values, reliabilities = {}) => {
+      const entries = Object.entries(values).filter(
+        ([, value]) => value !== null && Number.isFinite(value),
+      );
+      if (!entries.length) return null;
+      let sum = 0;
+      let weightSum = 0;
+      entries.forEach(([side, value]) => {
+        const reliability = clamp(reliabilities[side] ?? 0.5, 0.05, 1);
+        const weight = reliability * reliability;
+        sum += value * weight;
+        weightSum += weight;
+      });
+      return weightSum > 0 ? sum / weightSum : null;
     };
-    const elbow = meanOfVisible(elbowBySide);
-    const shoulderAngle = meanOfVisible(shoulderBySide);
+    const elbow = meanOfVisible(elbowBySide, elbowRelBySide);
+    const shoulderAngle = meanOfVisible(shoulderBySide, shoulderRelBySide);
     const armAsymmetry =
       elbowBySide.left !== null && elbowBySide.right !== null
         ? Math.abs(elbowBySide.left - elbowBySide.right)
@@ -2755,16 +2795,55 @@
       (Math.atan2(-(foot.y - heel.y), Math.max(0.001, Math.abs(foot.x - heel.x))) * 180) / Math.PI;
     const kneeDriveHeight = (pelvis.y - points[other.knee].y) / torsoLength;
     const heelRecoveryHeight = (pelvis.y - ankle.y) / torsoLength;
-    const visibility =
-      [support.shoulder, support.hip, support.knee, support.ankle, support.foot].reduce(
-        (sum, index) => sum + (points[index].v ?? 0),
-        0,
-      ) / 5;
+    const pelvisReliability = (points[23].v + points[24].v) / 2;
+    const reliability = {
+      torso: shoulder.v * 0.35 + hip.v * 0.35 + pelvisReliability * 0.3,
+      hip: jointReliability(shoulder, hip, knee),
+      knee: jointReliability(hip, knee, ankle),
+      ankle: jointReliability(knee, ankle, foot),
+      shinTilt: jointReliability(knee, ankle, foot),
+      footAngle: jointReliability(heel, foot, ankle),
+      otherHip: jointReliability(points[other.shoulder], points[other.hip], points[other.knee]),
+      otherKnee: jointReliability(points[other.hip], points[other.knee], points[other.ankle]),
+      thighSeparation: (points[23].v + points[24].v + points[25].v + points[26].v) / 4,
+      elbow:
+        elbowBySide.left !== null && elbowBySide.right !== null
+          ? (elbowRelBySide.left + elbowRelBySide.right) / 2
+          : elbowRelBySide.left || elbowRelBySide.right || 0,
+      shoulder:
+        shoulderBySide.left !== null && shoulderBySide.right !== null
+          ? (shoulderRelBySide.left + shoulderRelBySide.right) / 2
+          : shoulderRelBySide.left || shoulderRelBySide.right || 0,
+      elbowLeft: elbowRelBySide.left,
+      elbowRight: elbowRelBySide.right,
+      shoulderLeft: shoulderRelBySide.left,
+      shoulderRight: shoulderRelBySide.right,
+      landing: (points[support.knee].v + points[support.ankle].v + points[support.foot].v + points[support.hip].v + points[support.shoulder].v) / 5,
+      hipAhead: jointReliability(shoulder, hip, ankle),
+      kneeDrive: (pelvisReliability + points[other.knee].v + points[support.shoulder].v + points[support.hip].v) / 4,
+      heelRecovery: (pelvisReliability + points[support.ankle].v + points[support.shoulder].v + points[support.hip].v) / 4,
+    };
+    const reliabilityValues = [
+      reliability.torso,
+      reliability.hip,
+      reliability.knee,
+      reliability.ankle,
+      reliability.thighSeparation,
+      reliability.elbow,
+      reliability.landing,
+      reliability.kneeDrive,
+      reliability.heelRecovery,
+    ].filter((value) => Number.isFinite(value));
+    const visibility = reliabilityValues.length
+      ? reliabilityValues.reduce((sum, value) => sum + value, 0) / reliabilityValues.length
+      : 0;
 
     return {
       stage,
       supportSide,
       visibility,
+      overallReliability: visibility,
+      reliability,
       torsoLean,
       hip: supportHip,
       knee: supportKnee,
@@ -2905,8 +2984,13 @@
     },
     front: {
       name: "前侧技术与角动量模型",
-      refs: "Mann & Sprague 1980；Hinrichs 1987",
-      short: "前摆膝领先、折叠回收与摆臂角动量有助于协调双腿节奏；具体角度区间属于训练经验值。",
+      refs: "Mann & Sprague 1980；Hinrichs 1987；郑雪峰等 2022",
+      short: "前摆膝领先、折叠回收与摆臂角动量有助于协调双腿节奏；摆动末期髋伸肌群积极伸展（臀鞭打）也是重要驱动来源。",
+    },
+    hipAnkle: {
+      name: "伸髋—踝屈驱动与“臀鞭打”模型",
+      refs: "郑雪峰等 2022；Bezodis et al. 2008；Clark et al. 2020",
+      short: "短跑推进不只靠伸膝：摆动末期积极伸髋、前支撑髋伸肌群和支撑后期踝跖屈共同产生向前驱动；膝更多承担重心保持与力量传递。",
     },
   };
 
@@ -3054,7 +3138,7 @@
           landingTitle,
           `本阶段落地偏移 +${Math.round(angles.landingOffset * 100)}% 躯干长度，训练参考上限为 +${Math.round(ranges.landing[1] * 100)}%。按冲量–动量思路，支撑脚相对膝越靠前，触地初期制动力臂通常越长；本视频没有测力数据，不能直接换算成制动力或冲量。`,
           "下一练：3×20 m A-skip（膝领先、脚在髋下回扒），随后 4×15 m 行进间跑，并逐帧复核当前阶段脚相对膝的位置；组间休息 90 s。",
-          "impulse",
+          "hipAnkle",
           "posture",
         );
       } else if (angles.landingOffset < ranges.landing[0]) {
@@ -3096,7 +3180,7 @@
           `${ranges.label}髋折叠偏多，支撑腿伸展不足`,
           `${ranges.label}髋角 ${Math.round(angles.hip)}°，低于训练参考下限 ${ranges.hip[0]}°。支撑髋角偏小意味着大腿相对躯干抬得较高，可能让支撑腿在身体下方的有效蹬伸行程不足。`,
           "下一练：2×20 s 墙面支撑蹬伸 + 3×20 m 后蹬跑，保持躯干稳定，让支撑腿向身体后侧充分伸展；复测同一阶段支撑髋角。",
-          "impulse",
+          "hipAnkle",
           "posture",
         );
       }
@@ -3179,8 +3263,8 @@
         tooBent ? "摆臂折叠过紧，摆幅半径偏小" : "摆臂打开过大，摆臂半径偏长",
         `肘屈角约 ${Math.round(angles.elbow)}°，偏离本工具采用的 75–105° 训练参考区间。摆臂的主要作用是平衡双腿角动量并协助垂直支撑节奏（Hinrichs 1987）；75–105° 属于短跑训练经验区间，并非所有运动员必须满足的硬性标准。`,
         tooBent
-          ? "下一练：2×15 次/侧原地分腿摆臂，保持肩放松、肘约 90°，前摆手到下颌附近、后摆手到髋后；再跑 3×20 m 让摆臂自然带动步频。"
-          : "下一练：2×15 次/侧靠墙摆臂，缩小手到身体的距离，保持肘约 90°，以肩为轴前后摆动；再跑 3×20 m，避免前臂向外甩动。",
+          ? "下一练：2×15 次/侧弓步画圆式摆臂——肩放松、肘向后使力、手掌向后切，再顺势摆到前上方画椭圆，顶点不要停顿；随后 3×20 m 跑让摆臂带动步频。"
+          : "下一练：2×15 次/侧靠墙或弓步画圆式摆臂——手贴近身体两侧画窄椭圆，肘约保持一个直角，向前上方回摆时不要让前臂向外飞；随后 3×20 m 跑。",
         "front",
         "arm",
       );
@@ -3265,7 +3349,7 @@
         text: `肘屈角约 ${Math.round(angles.elbow)}°，接近约 90° 的短跑摆臂训练姿势；两侧肘角差异${
           angles.armAsymmetry !== null ? `约 ${Math.round(angles.armAsymmetry)}°` : "因局部遮挡未完整计算"
         }。`,
-        drill: "继续保持肩部放松，把摆臂节奏与对侧腿的蹬摆同步。",
+        drill: "继续保持肩部放松；把摆臂想成身体两侧画小椭圆：肘向后使力、手向前回摆，前后顶点都不要停顿，并与对侧腿同步。",
         model: POSE_MECHANICS_MODELS.front.name,
         evidence: POSE_MECHANICS_MODELS.front.refs,
         rationale: "摆臂可平衡下肢角动量并帮助维持步频节奏；75–105° 为本工具训练参考范围。",
@@ -3610,6 +3694,23 @@
       { x: 0, y: 0, width: 1, height: 1, label: "full" },
       ...getPoseDetectionCrops(width, height, time).slice(0, Math.max(0, maxCrops)),
     ];
+    const keyIndices = [11, 12, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+    const criticalIndices = [23, 24, 25, 26, 27, 28];
+    const scoreCandidate = (raw) => {
+      const confidenceAt = (index) =>
+        clamp(Math.min(Number(raw[index]?.visibility ?? 1), Number(raw[index]?.presence ?? 1)), 0, 1);
+      const keyMean =
+        keyIndices.reduce((sum, index) => sum + confidenceAt(index), 0) / keyIndices.length;
+      const criticalMean =
+        criticalIndices.reduce((sum, index) => sum + confidenceAt(index), 0) / criticalIndices.length;
+      const borderCount = keyIndices.filter((index) => {
+        const x = Number(raw[index]?.x);
+        const y = Number(raw[index]?.y);
+        return !Number.isFinite(x) || !Number.isFinite(y) || x < 0.004 || x > 0.996 || y < 0.004 || y > 0.996;
+      }).length;
+      return clamp(keyMean * 0.55 + criticalMean * 0.45 - (borderCount / keyIndices.length) * 0.35, 0, 1);
+    };
+    let best = null;
     for (const crop of attempts) {
       const sx = Math.round(clamp(crop.x, 0, 1) * width);
       const sy = Math.round(clamp(crop.y, 0, 1) * height);
@@ -3624,23 +3725,32 @@
         const result = runtime.landmarker.detect(canvas);
         const raw = result.landmarks?.[0];
         if (!raw || raw.length < 33) continue;
-        return {
+        const quality = scoreCandidate(raw);
+        const candidate = {
           landmarks: raw.map((landmark) => ({
             x: clamp((sx + landmark.x * sw) / width, 0, 1),
             y: clamp((sy + landmark.y * sh) / height, 0, 1),
             z: (landmark.z || 0) * (sw / width),
-            visibility: landmark.visibility ?? 1,
-            presence: landmark.presence ?? 1,
+            visibility: clamp(Number(landmark.visibility ?? 1), 0, 1),
+            presence: clamp(Number(landmark.presence ?? 1), 0, 1),
+            confidence: clamp(
+              Math.min(Number(landmark.visibility ?? 1), Number(landmark.presence ?? 1)),
+              0,
+              1,
+            ),
           })),
           imageWidth: width,
           imageHeight: height,
           cropLabel: crop.label,
+          detectionQuality: quality,
         };
+        if (!best || quality > best.detectionQuality) best = candidate;
+        if (quality >= 0.76) return candidate;
       } catch {
         // 当前取景失败时继续尝试下一种裁剪区域。
       }
     }
-    return null;
+    return best;
   }
 
   function extractPoseFromVideoFrame(time, runtime, runId, progress, statusText) {
@@ -3841,7 +3951,6 @@
     ) {
       return angles;
     }
-    const alpha = 0.68;
     const blended = { ...angles };
     [
       "torsoLean",
@@ -3860,10 +3969,14 @@
       "shoulder",
     ].forEach((key) => {
       if (Number.isFinite(angles[key]) && Number.isFinite(previous[key])) {
+        const delta = Math.abs(angles[key] - previous[key]);
+        const alpha = delta > 16 ? 1 : delta > 6 ? 0.78 : 0.56;
         blended[key] = previous[key] + alpha * (angles[key] - previous[key]);
       }
     });
     if (angles.elbow !== null && previous.elbow !== null) {
+      const delta = Math.abs(angles.elbow - previous.elbow);
+      const alpha = delta > 16 ? 1 : delta > 6 ? 0.78 : 0.56;
       blended.elbow = previous.elbow + alpha * (angles.elbow - previous.elbow);
     }
     return blended;
@@ -4863,9 +4976,9 @@
           cueTitle: "脚在身下“扒地”，不是前面“够步”",
           cueText: "把跑道想成一块烫脚的地面：脚一碰就快速向后扒走。膝盖先领，脚掌跟回髋部下面，不要为了迈大步把脚伸出去。",
           drillSteps: [
-            "3×20 m A-skip：膝盖向前领，脚像从髋部下面“抽”出来，不要向前踢。",
-            "4×15 m 轻快跑：脑子里只说“脚落身下、一碰就走”，每组之间走回恢复。",
-            "每次跑完停一帧看落脚：脚是不是跑到了膝盖前面。",
+            "放脚 2×8 次/侧：扶稳、保持髋高，摆动腿从后向前下画椭圆，脚踝快速归位；不要为了抬膝往后坐。",
+            "A-skip 2×20 m：膝盖向前领，脚像从髋部下面“抽”出来，不要向前踢。",
+            "4×15 m 轻快跑：只说“脚落身下、一碰就走”，每次停帧检查脚是不是跑到膝盖前面。",
           ],
           integration: "把提示带进 4×15 m 跑：前几步别急着迈大，先让脚落回身下，再用脚掌向后扒地。",
           successCriteria: `复测同一“${ranges.label}”帧时，落脚点回到身体下方附近（训练参考 ${Math.round(ranges.landing[0] * 100)}%–${Math.round(ranges.landing[1] * 100)}% 躯干长度），连续两步都这样。`,
@@ -4879,9 +4992,9 @@
         cueTitle: "脚掌落在身下，髋部向前“送”",
         cueText: "想象有人在髋部前面轻轻拉你：脚掌落到身体下方后，马上把膝盖向前上方领，不要只在后面蹬。",
         drillSteps: [
-          "行进间高抬腿 2×6 次：先让膝盖领到身体前面，再快速落回身下。",
-          "跨步跳 3×20 m：每一步都像把身体从后面“送”到前脚上方。",
-          "跑 3×20 m，只检查落点和髋部有没有一起向前。",
+          "前倒出步 2×4–6 次：身体像一块板从脚踝前倒，快失衡时自然出步，不要先弯腰。",
+          "行进间高抬腿 2×6 次：膝盖领到身体前面，再快速落回身下。",
+          "跑 3×20 m，只检查脚掌是否落在身下、髋部有没有一起向前送。",
         ],
         integration: "把提示带进 3×20 m 加速跑：先让身体来到前脚上方，再用脚掌向后扒地，不要坐着等腿往前够。",
         successCriteria: `复测同一“${ranges.label}”帧时，脚不再拖得太靠后，落脚点回到训练参考 ${Math.round(ranges.landing[0] * 100)}%–${Math.round(ranges.landing[1] * 100)}% 躯干长度，髋部也能向前送开。`,
@@ -4897,14 +5010,14 @@
         cueTitle: "后脚蹬完，像把裤腿甩到身后",
         cueText: "想象蹬地结束时，髋部向前、后腿向后，把身体拉成一条长线；不是蹲在支撑腿上等下一步。",
         drillSteps: [
-          "墙面支撑蹬伸 2×20 秒：身体保持一条斜线，后腿蹬直后把髋部向前送。",
-          "后蹬跑 3×20 m：每一步都像把后腿“甩”到身体后面。",
-          "最后跑 3×20 m，只感受髋部有没有真正打开。",
+          "前倒出步 2×4–6 次：从脚踝整体前倒，快要失位时自然出步，让髋部在“被迫出步”中打开。",
+          "放脚 2×8 次/侧：保持髋高，腿做椭圆下摆，脚踝快速归位，不要往后坐。",
+          "后蹬跑 3×20 m：每步都像把后腿“甩”到身后，再检查髋部有没有真正打开。",
         ],
         integration: "把感觉带进 3×20 m 后蹬跑：脚蹬完不要马上收腿，让髋部先向前送开，再开始下一次前摆。",
         successCriteria: `复测同一“${ranges.label}”帧时，支撑髋角回到 ${ranges.hip[0]}–${ranges.hip[1]}°，动作看起来像身体被拉长，而不是缩在支撑腿上。`,
         retest: `下一次训练用同一机位复拍“${ranges.label}”关键帧，连续两步检查髋部是否都能充分打开。`,
-        sequence: "热身 → 墙面蹬伸 2×20 秒 → 后蹬跑 3×20 m → 加速跑 3×20 m → 停帧看髋",
+        sequence: "热身 → 前倒出步 2×4–6 次 → 放脚 2×8/侧 → 后蹬跑 3×20 m → 停帧看髋",
       };
     }
 
@@ -4915,14 +5028,14 @@
         cueTitle: "轻点地面，快速弹走",
         cueText: "地面像烫脚板，脚掌一点就离开；膝盖保持有弹性，不要往下坐。发力意识是脚踝和脚掌往上弹，不是用膝盖往下扛。",
         drillSteps: [
+          "放脚 2×8 次/侧：高重心、椭圆下摆，脚踝快速归位；先解决“下摆慢、落点拖”的问题。",
           "双脚 Pogo Hops 3×10 次：前脚掌落地，膝盖只轻轻让一点，马上弹起来。",
-          "单脚弹跳 3×8 次/侧：想象脚下是弹簧板，触地越短越好，不要蹲深。",
-          "最后跑 3×20 m，要求脚步轻、落地快、声音均匀。",
+          "跑 3×20 m：要求脚步轻、落地快、声音均匀，不再往下坐。",
         ],
         integration: "把“轻点就弹”带进 3×20 m 轻快跑：不追求大步，先把触地变短、动作变轻。",
         successCriteria: `复测“${ranges.label}”时，支撑膝角回到 ${ranges.knee[0]}–${ranges.knee[1]}°，看起来不再往下坐，触地也更短促。`,
         retest: `本组课末或下一次训练，用同一机位复拍“${ranges.label}”关键帧，连续两步都比较膝盖下沉幅度。`,
-        sequence: "热身 → Pogo 3×10 → 单脚弹跳 3×8/侧 → 轻快跑 3×20 m → 同机位复拍",
+        sequence: "热身 → 放脚 2×8/侧 → Pogo 3×10 → 轻快跑 3×20 m → 同机位复拍",
       };
     }
 
@@ -4987,14 +5100,14 @@
           cueTitle: "脚跟找屁股，再把膝盖送出去",
           cueText: "想象腿是一把折叠尺：先迅速折短，再向前打开。不要整条腿直直往前甩，也不要刻意把脚往前踢。",
           drillSteps: [
-            "脚跟回收跑 3×15 m：只练小腿快速折向臀部。",
-            "俯卧屈膝收腿 2×10 次：脚跟主动靠近臀部，不抬腰。",
-            "Wicket Runs 3×20 m：折回来、膝盖向前，再接下一次。",
+            "放脚 2×8 次/侧：高重心、椭圆下摆、脚踝快速归位，训练下摆腿与折叠回收的连续轨迹。",
+            "脚跟回收跑 3×15 m：只练小腿快速折向臀部，不在最高点停住。",
+            "跑格练习 2–3×30 m：格距先按身高和步长调到自然，再体会“折回—膝盖向前—放脚”。",
           ],
           integration: "把“先折再开”带进 3×20 m 跑：每次前摆前先感觉脚跟向臀部靠一下，再把膝盖送出去。",
           successCriteria: `复测“${ranges.label}”时，脚跟回收高度达到 ${ranges.heelRecovery[0].toFixed(2)} 倍躯干以上，后腿不再拖成长杆。`,
           retest: `同机位复拍“${ranges.label}”关键帧，连续两步比较脚跟回收高度。`,
-          sequence: "热身 → 俯卧收腿 2×10 → 脚跟回收跑 3×15 m → Wicket Runs 3×20 m → 同机位复拍",
+          sequence: "热身 → 放脚 2×8/侧 → 脚跟回收跑 3×15 m → 跑格 2–3×30 m → 同机位复拍",
         };
       }
       if (/后方腿|后折|后方/.test(title)) {
@@ -5058,14 +5171,14 @@
         cueTitle: "不是低头，是从脚踝把整个人送向前",
         cueText: "保持身体像一块直板，从脚踝整体向前倾；想象地面在把你斜着推出去，而不是自己弯腰往前扑。",
         drillSteps: [
-          "墙面支撑前倾 2×20 秒：脚踝向前，身体保持直板。",
-          "静止启动加速跑 4×15 m：第一步就把身体向前送，不先往上跳。",
-          "跑完看躯干：是整体斜线，还是只有头低下去。",
+          "前倒出步 2×4–6 次：双脚与肩同宽，身体像一块板从脚踝前倒，快失衡时自然出步；不要先弯腰。",
+          "墙面支撑前倾 2×20 秒：脚踝向前，身体保持一条直板。",
+          "静止启动加速跑 4×15 m：第一步就把身体向前送，跑完检查是整体斜线还是只低头。",
         ],
         integration: "把“整体前倾”带进 4×15 m 加速跑：从第一步起就让地面把你斜着送出去，前几步不要急着站直。",
         successCriteria: `复测“${ranges.label}”时，躯干前倾回到 ${ranges.torso[0]}–${ranges.torso[1]}°，而且是从脚踝开始，不是低头弯腰。`,
         retest: `同机位复拍“${ranges.label}”关键帧，连续两步比较耳—肩—髋是否形成同一条斜线。`,
-        sequence: "热身 → 墙面支撑前倾 2×20 秒 → 静止启动 4×15 m → 停帧看身体斜线 → 同机位复拍",
+        sequence: "热身 → 前倒出步 2×4–6 次 → 墙面支撑前倾 2×20 秒 → 静止启动 4×15 m → 同机位复拍",
       };
     }
 
@@ -5075,32 +5188,32 @@
         ? {
             focusTitle: "手别抱在肚子前面，摆臂像两把小锤子前后敲",
             why: "手臂缩得太紧，摆臂会变成小碎动作，带不起腿的节奏。把肘留住大约一个直角，让手在身体两侧前后摆。",
-            cueTitle: "前手到下巴旁，后手到髋旁",
-            cueText: "肩膀放松，手肘留住大约一个直角；想象两只小锤子在身体两侧前后敲，不要横着甩，也不要抱住肚子。",
+            cueTitle: "手在身体两侧画小椭圆，不要抱在肚子前",
+            cueText: "肩膀放松，想象手肘向后画圆：肘向后使力，手掌像向后切一下，再顺势摆到前上方；不要到顶点停住，也不要抱住肚子。",
             drillSteps: [
-              "原地分腿摆臂 2×15 次/侧：手从下巴摆到髋旁，肩不耸。",
-              "慢跑 3×20 m：让摆臂自然带着腿走。",
-              "加速跑 3×20 m：只提醒“手前后走、不要抱肚子”。",
+              "弓步画圆式摆臂 2×15 次/侧：躯干稳定略前倾，肘向后使力、手掌向后切，再顺势摆到前上方；不要抱住肚子或在顶点停住。",
+              "原地分腿摆臂 2×15 次/侧：保持刚才画圆的轨迹，肩部下沉、不耸。",
+              "跑 3×20 m：只提醒“手前后画圆走、不要抱肚子”。",
             ],
             integration: "把“小锤子前后敲”带进 3×20 m 跑：前摆时手到下巴旁，后摆时手到髋旁，别把拳头抱在身前。",
             successCriteria: `复测“${ranges.label}”时，肘屈回到 ${ranges.elbow[0]}–${ranges.elbow[1]}°，手能在身体两侧充分前后摆。`,
             retest: `同机位复拍“${ranges.label}”关键帧，连续两步检查肘角和摆臂幅度。`,
-            sequence: "热身 → 原地摆臂 2×15/侧 → 慢跑 3×20 m → 加速跑 3×20 m → 同机位复拍",
+            sequence: "热身 → 弓步画圆式摆臂 2×15/侧 → 原地摆臂 2×15/侧 → 跑 3×20 m → 同机位复拍",
           }
         : {
-            focusTitle: "手臂别甩得太开，手肘留住一个直角",
-            why: "前臂向外飞，摆臂会变成左右甩，反而帮不上腿。把手收回到身体两侧，像钟摆一样前后走。",
-            cueTitle: "手靠近身体，像钟摆前后摆",
-            cueText: "肩膀放松，手不要向外飞。前手到下巴旁，后手到髋旁，想象手臂是挂在肩上的钟摆。",
+            focusTitle: "手臂别甩得太开，改成在身体两侧画小椭圆",
+            why: "前臂向外飞，摆臂会变成左右甩，反而帮不上腿。把手收回到身体两侧，让手肘带着手画窄椭圆，而不是横着甩。",
+            cueTitle: "手靠近身体，像在两侧画小椭圆",
+            cueText: "肩膀放松，手不要向外飞。肘向后使力，手掌向后切，再顺势到前上方；想象两臂各在身体侧面画一个窄椭圆。",
             drillSteps: [
-              "靠墙摆臂 2×15 次/侧：手向后只到髋旁，手肘保持约一个直角。",
-              "原地摆臂 2×15 次/侧：只让肩膀转动，不要左右甩前臂。",
-              "跑 3×20 m：提醒“手收回来、前后摆”。",
+              "弓步画圆式摆臂 2×15 次/侧：两臂贴近身体两侧画椭圆，肘向后使力，手向前上方回摆；前臂不要向两侧飞。",
+              "靠墙/原地摆臂 2×15 次/侧：保持肘约一个直角，肩不耸，前后顶点都不停顿。",
+              "跑 3×20 m：只提醒“手收回来、前后画圆”。",
             ],
             integration: "把“钟摆摆臂”带进 3×20 m 跑：手收在身体两侧，前后摆，不要横着甩。",
             successCriteria: `复测“${ranges.label}”时，肘屈回到 ${ranges.elbow[0]}–${ranges.elbow[1]}°，前臂不再向两侧飞。`,
             retest: `同机位复拍“${ranges.label}”关键帧，连续两步检查肘角和肩部是否放松。`,
-            sequence: "热身 → 靠墙摆臂 2×15/侧 → 原地摆臂 2×15/侧 → 跑 3×20 m → 同机位复拍",
+            sequence: "热身 → 弓步画圆式摆臂 2×15/侧 → 靠墙强化 2×15/侧 → 跑 3×20 m → 同机位复拍",
           };
     }
 
@@ -5203,13 +5316,13 @@
         cueText: "想象速度是一股水，越到后面越要放松，让它自己往前流。下巴松、拳头松、肩膀沉下去，只用更快的摆臂把节奏带住。",
         drillSteps: [
           "20 米 Gather：步子变小、摆臂变快，像脚底在地上快速“哒哒”过，但肩膀别耸。",
+          "六六八跑 2 组：高重心、主动前倾、摆臂像向后切，按快 6—慢 6—快 8 步跑；慢段是收节奏，不是垮下来。",
           "2×30 米放松保持跑：前 20 米把速度拉起来，最后 10 米只想“快而松”，不要咬紧牙关。",
-          "每次跑完问自己一句：最后 10 米是越跑越顺，还是越跑越硬？",
         ],
         integration: "充分热身后做 2×30 米：前 20 米建立速度，最后 10 米只想着“肩膀沉、手快、脚轻”，组间走回 2–3 分钟。",
         successCriteria: `下次最后一段还能留住峰值速度的 90% 左右（本次 ${(a.retention * 100).toFixed(0)}%），而且最后 10 米不是靠耸肩、仰头、咬牙硬撑。`,
         retest: "至少隔 48 小时、在完全热身后复测；用固定机位比较峰值速度和最后 10 m 的保持率。",
-        sequence: "热身 → 放松摆臂“松下巴、松拳头” → 20 m Gather → 2×30 m 快而松 → 走回恢复 → 同机位复测",
+        sequence: "热身 → 20 m Gather → 六六八跑 2 组 → 2×30 m 快而松 → 走回恢复 → 同机位复测",
         seekTo: holdPhase?.start ?? a.peak.t,
         caveat: `发力感觉参考：${cue.source}。后程掉速也可能只是跑得太短、太累或镜头误差，别用一次视频给自己贴标签。`,
       };
@@ -5225,14 +5338,14 @@
         cueTitle: "低、平、快：髋往前送，不向上跳",
         cueText: "想象地面在斜着推你：第一步像把身体从起跑线上“抽”出去，前摆手快、后手只到髋，前几步脚收得低，不要先站起来。",
         drillSteps: [
-          "2×10 米墙面支撑启动：身体像一块板从脚踝斜出去，耳朵、肩、髋、脚踝尽量一条线。",
+          "前倒出步 2×4–6 次：双脚与肩同宽，身体像一块板从脚踝前倒，快失衡时自然出步；不要先弯腰，感受“被迫出步”把髋打开。",
           "3×10 米起跑：只盯前 3 步——前摆快、脚收得低，别急着抬头挺胸。",
           "3×20 米加速跑：前面像贴着地面往前穿，后面让身体自然“长高”，不要一下子站直。",
         ],
         integration: "充分热身后做 3×20 米：起跑前只想“低、平、快”，每次只检验是不是更快进入高速，不要一边加速一边改摆臂、抬头和落脚。",
         successCriteria: `下次同样距离里，会更早进入接近最高速的状态（本次用了约 ${Math.max(0, accelPhase.end - a.startTime).toFixed(2)} 秒），而且前几步不是先往上蹦。`,
         retest: "同样机位、同样距离再拍一次，重点看前 10 米是不是更“窜”，不要只比较最后跑得多快。",
-        sequence: "热身 → 墙面斜板启动 2×10 米 → 起跑 3×10 米 → 加速跑 3×20 米 → 走回恢复 → 同机位复测",
+        sequence: "热身 → 前倒出步 2×4–6 次 → 起跑 3×10 米 → 加速跑 3×20 米 → 走回恢复 → 同机位复测",
         seekTo: drivePhase?.start ?? a.startTime,
         caveat: `发力感觉参考：${cue.source}。只有视频真的拍到了起动和前几步才适合用这句提示；没拍到起跑时，把它当作下一次训练的小实验。`,
       };
@@ -5313,12 +5426,12 @@
         drillSteps: [
           "先回看相差最大的两步，是不是一次按“刚碰地”、一次按“已经踩实了”。",
           "3×10 次 Pogo/Bounce：像踩小弹簧板，前脚掌一碰就弹，别蹲深。",
-          "3×20 米 A-skip 或轻快跑：每一步尽量“哒”得一样响、一样快。",
+          "六六八跑 2 组：高重心、主动前倾，按快 6—慢 6—快 8 步跑；动作稳定后再加跑格 2×30 米。",
         ],
         integration: "充分热身后做 3×20 米轻快节奏跑，走回去再跑；每组只追求“步步一个鼓点”，不要跑到动作散掉才停。",
         successCriteria: `下次同样方法标记，几步之间的差距降到 8% 左右或更小（本次 ${(gait.contactCv * 100).toFixed(1)}%）；要像鼓点变齐，不能靠改标记标准“做出来”。`,
         retest: "同样角度、同样帧率再拍 2–4 步，用完全一样的标准重新标。",
-        sequence: "先核对标记 → Pogo/Bounce 2–3 组 → 轻快节奏跑 3×20 米 → 同标准复测",
+        sequence: "先核对标记 → Pogo/Bounce 3×10 → 六六八跑 2 组 → 同标准复测",
         seekTo: gait.completeEntries[0].contactStart,
         caveat: `发力感觉参考：${cue.source}。如果镜头抖动或标记标准一变再变，先修数据再练动作。`,
       };
@@ -5335,13 +5448,13 @@
         cueText: "别把脚掌在地面上“压扁”。想象地面很烫，脚一碰上就马上离开；不是用力蹦高，而是把地面当成蹦床，轻轻一碰就弹走。",
         drillSteps: [
           "3×10 次双脚 Pogo：像踩小弹簧，前脚掌一碰就弹，膝盖别往下坐。",
-          "2×20 米 A-skip：膝盖领先，脚像碰到烫地板一样快速收回。",
+          "放脚 2×8 次/侧：扶稳、保持髋高，摆动腿做椭圆下摆，脚踝快速归位；不要为了抬膝往后坐。",
           "3×20 米轻快跑：只听“哒哒哒”是否轻快；动作变重就停，不把疲劳带进去。",
         ],
         integration: "这次小实验放在训练前段、身体还轻的时候做；热身后跑 3×20 米，走回恢复，不跟大训练量一起上。",
         successCriteria: "下次再标时，脚在地面上的时间比这次短，或者弹在空中的时间更长，同时几步仍然像一个鼓点、动作不僵硬。",
         retest: "3–7 天后用同样角度和帧率再拍一次相近速度的跑动，按同样标准标记。",
-        sequence: "热身 → 弹簧 Pogo 3×10 → A-skip 2×20 米 → 轻快跑 3×20 米 → 走回恢复 → 同标准复测",
+        sequence: "热身 → 弹簧 Pogo 3×10 → 放脚 2×8/侧 → 轻快跑 3×20 米 → 走回恢复 → 同标准复测",
         seekTo: gait.completeEntries[0].contactStart,
         caveat: `发力感觉参考：${cue.source}。脚在地上多久会受速度、鞋和地面影响，这只是训练实验，不是“越短越正确”的死标准。`,
       };
@@ -5369,11 +5482,922 @@
     };
   }
 
+  const SPRINT_PRACTICE_LIBRARY = {
+    forwardFall: {
+      name: "前倒出步",
+      cue: "身体像一块板从脚踝整体前倒，快要失去平衡的瞬间自然出步；不要先弯腰、不要往后坐。",
+      dose: "准备活动后 2×4–6 次，先慢后快；重点看出步是否自然、髋部是否打开。",
+      fault: "不要弯腰低头或先向前够一大步；站不稳时先缩小前倾幅度。",
+      source: "李睿（2020）· 姚俊组“三大法宝”",
+    },
+    circleArm: {
+      name: "弓步画圆式摆臂",
+      cue: "弓步站稳、躯干稳定略前倾，两臂贴身体两侧画椭圆：肘向后使力，手掌向后切，再顺势摆到前上方；不要在最高点停住。",
+      dose: "2×15 次/侧，先慢后快；没有教练指导不额外加负重。",
+      fault: "不要耸肩、只甩前臂，或把手臂摆到前后顶点后停一下再回来。",
+      source: "李睿（2020）· 姚俊组“三大法宝”",
+    },
+    footDrop: {
+      name: "放脚",
+      cue: "扶稳、髋高且居中，支撑腿站稳；摆动腿从后向前下做椭圆下摆，脚踝快速归位。整个动作尽量保持踝、膝、髋约 90° 的预备关系。",
+      dose: "2×8 次/侧，先慢后快，再接 3×15–20 m 轻快跑。",
+      fault: "不要为了抬膝往后坐、塌腰或让重心掉下去。",
+      source: "李睿（2020）· 姚俊组“三大法宝”",
+    },
+    sixSixEight: {
+      name: "六六八跑",
+      cue: "高重心、主动前倾，摆臂像向后切；按快 6 步—慢 6 步—快 8 步跑，“慢”是收节奏，不是垮下来。",
+      dose: "先做 2 组，组间充分走回；动作散或节奏乱就停止。",
+      fault: "不要只让膝盖以下乱忙；抬膝和落踝要配合，不能出现明显停顿或脱节。",
+      source: "李睿（2020）· 姚俊组节奏训练",
+    },
+    wickets: {
+      name: "跑格练习",
+      cue: "格子距离按身高和步长调整（案例常用约 1.8–2.5 m）；高重心、向前推，每步都像踩在下一格上方。",
+      dose: "2–3×30 m；不要照搬别人的格距，先保证步点自然。",
+      fault: "格距太大或太小都不好；不要为了踩格硬跨大步。",
+      source: "李睿（2020）· 姚俊组节奏训练",
+    },
+  };
+
+  const CORRECTION_RECOVERY_NOTE =
+    "高强度速度/加速课后先放松走或慢跑，再做动态与静态拉伸；同类型高速课尽量间隔约 48 小时，睡够 8–9 小时。案例组每月安排约 6–8 天休息；恢复不足时不要用“更累”硬顶（李睿 2020；郑雪峰等 2022）。";
+
+  function decorateCorrectionPlan(plan, mode) {
+    if (!plan) return plan;
+    const signature = `${plan.focusTitle} ${plan.why} ${plan.cueTitle}`;
+    const keys = [];
+    const add = (key) => {
+      if (SPRINT_PRACTICE_LIBRARY[key] && !keys.includes(key) && keys.length < 2) keys.push(key);
+    };
+    let evidenceNote = "";
+
+    if (mode === "speed") {
+      if (/起跑|加速|箭|建立/.test(signature)) {
+        add("forwardFall");
+        add("wickets");
+        evidenceNote =
+          "负荷参考（郑雪峰等 2022 引 Haugen 等 2019）：加速课常用 10–50 m、强度 >98%、次间 2–7 分钟、单课约 100–300 m；这是精英训练范围，业余和青少年应减量，不能把力竭当作质量。";
+      } else if (/后程|末段|速度|水|保持|僵/.test(signature)) {
+        add("sixSixEight");
+        add("wickets");
+        evidenceNote =
+          "负荷参考（郑雪峰等 2022 引 Haugen 等 2019）：最大速度课常用 10–30 m 途中跑、强度 >98%、恢复 4–15 分钟；短跑专项耐力常用 80–150 m、>95%、恢复 8–30 分钟；速度耐力 60–80 m、90–95%、次间 2–4 分钟。上述为精英文献范围，先保证动作质量与恢复。";
+      } else {
+        add("sixSixEight");
+        add("forwardFall");
+        evidenceNote =
+          "郑雪峰等（2022）强调：ATP-PCr 决定前程加速，糖酵解动员速率影响后半程，训练应以短距离、高强度和适宜间歇为主，不把长期疲劳积累当成训练质量。";
+      }
+    } else if (mode === "gait") {
+      if (/鼓点|节奏|稳定/.test(signature)) {
+        add("sixSixEight");
+        add("wickets");
+        evidenceNote =
+          "李睿（2020）记录姚俊组把节奏训练放在一定强度下完成，常用六六八跑、跑格、加速跑，目标是让上肢与下肢更协调并延长保持最高速度的距离；这属于案例训练经验，不是统一处方。";
+      } else {
+        add("footDrop");
+        add("sixSixEight");
+        evidenceNote =
+          "放脚练习来自姚俊组技术训练案例（李睿 2020）：强调高重心、腿做椭圆下摆和快速归位；案例经验需结合个人水平，不能只凭一次视频决定长期技术风格。";
+      }
+    } else {
+      const poseFrame = selectedPoseFrame();
+      if (poseFrame) {
+        analyzeJiangsuTechniques(poseFrame, state.poseFrames)
+          .filter((item) => item.score >= 2.5)
+          .forEach((item) => add(item.key));
+        if (!keys.length) add("footDrop");
+        if (keys.length < 2) add("sixSixEight");
+      } else {
+        add("footDrop");
+        add("forwardFall");
+      }
+      evidenceNote =
+        "郑雪峰等（2022）总结：短跑推进不只看伸膝，摆动末期积极伸髋、前支撑伸髋和支撑后期踝跖屈共同构成“臀鞭打—踝屈”驱动；膝更多负责保持重心和传力。二维视频看不到肌肉激活和地面反力，这里只把角度当作训练线索。";
+    }
+
+    return {
+      ...plan,
+      methods: keys.map((key) => SPRINT_PRACTICE_LIBRARY[key]),
+      recovery: plan.recovery || CORRECTION_RECOVERY_NOTE,
+      evidenceNote: plan.evidenceNote || evidenceNote,
+    };
+  }
+
+  const ELITE_BENCHMARKS = {
+    world: {
+      label: "世界名将",
+      male: [
+        { name: "Usain Bolt", country: "牙买加", pb: 9.58, note: "世界纪录" },
+        { name: "Tyson Gay", country: "美国", pb: 9.69, note: "世锦赛冠军" },
+        { name: "Yohan Blake", country: "牙买加", pb: 9.69, note: "世锦赛冠军" },
+        { name: "Asafa Powell", country: "牙买加", pb: 9.72, note: "前世界纪录" },
+      ],
+      female: [
+        { name: "Florence Griffith-Joyner", country: "美国", pb: 10.49, note: "世界纪录" },
+        { name: "Elaine Thompson-Herah", country: "牙买加", pb: 10.54, note: "奥运冠军" },
+        { name: "Shelly-Ann Fraser-Pryce", country: "牙买加", pb: 10.60, note: "世锦赛冠军" },
+        { name: "Carmelita Jeter", country: "美国", pb: 10.64, note: "世锦赛冠军" },
+      ],
+    },
+    asia: {
+      label: "亚洲名将",
+      male: [
+        { name: "苏炳添", country: "中国", pb: 9.83, note: "亚洲纪录" },
+        { name: "Femi Ogunode", country: "卡塔尔", pb: 9.91, note: "亚运会冠军" },
+        { name: "谢震业", country: "中国", pb: 9.97, note: "中国历史第二" },
+        { name: "张培萌", country: "中国", pb: 10.00, note: "中国前纪录" },
+      ],
+      female: [
+        { name: "李雪梅", country: "中国", pb: 10.79, note: "亚洲纪录" },
+        { name: "韦永丽", country: "中国", pb: 10.99, note: "亚运会冠军" },
+        { name: "葛曼棋", country: "中国", pb: 11.04, note: "亚运会冠军" },
+        { name: "Olga Safronova", country: "哈萨克斯坦", pb: 11.09, note: "亚洲名将" },
+      ],
+    },
+    china: {
+      label: "中国名将",
+      male: [
+        { name: "苏炳添", country: "中国", pb: 9.83, note: "全国/亚洲纪录" },
+        { name: "谢震业", country: "中国", pb: 9.97, note: "全国历史第二" },
+        { name: "张培萌", country: "中国", pb: 10.00, note: "前全国纪录" },
+      ],
+      female: [
+        { name: "李雪梅", country: "中国", pb: 10.79, note: "全国/亚洲纪录" },
+        { name: "韦永丽", country: "中国", pb: 10.99, note: "亚运会冠军" },
+        { name: "葛曼棋", country: "中国", pb: 11.04, note: "亚运会冠军" },
+      ],
+    },
+    jiangsu: {
+      label: "江苏姚俊组案例",
+      male: [
+        { name: "潘 XX", country: "江苏", pb: 10.22, test100: 10.64, step: 2.03, cadence: 4.63, note: "姚俊组案例" },
+        { name: "徐 XX", country: "江苏", pb: 10.21, test100: 10.63, step: 2.02, cadence: 4.66, note: "姚俊组案例" },
+        { name: "王 XX", country: "江苏", pb: 10.56, test100: 10.56, step: 1.98, cadence: 4.74, note: "姚俊组案例" },
+      ],
+      female: [],
+    },
+  };
+
+  const JIANGSU_GROUP_BENCHMARK = {
+    step: (2.03 + 2.02 + 1.98) / 3,
+    cadence: (4.63 + 4.66 + 4.74) / 3,
+    label: "江苏姚俊组 3 名男子运动员 100 m 测试均值",
+    source: "李睿（2020）表 10",
+  };
+
+  const BOLT_MEASURED_TECH = {
+    athlete: "Usain Bolt",
+    event: "2011 Zagreb 100 m 决赛 · 70–90 m 最大速度段",
+    source: "Čoh et al. 2018, Kinesiology 50(2):172–180, DOI 10.26582/k.50.2.10",
+    kneeMaxFlexion: 145,
+    footGroundAtStrike: 19.5,
+    brakingPct: 37,
+    propulsionPct: 63,
+    contactMs: 86,
+    flightMs: 145,
+    comDropCm: 4.5,
+  };
+
+  const ELITE_TECH_PROFILES = {
+    world: {
+      label: "博尔特实测特征 · 臀鞭打 / 踝屈驱动型",
+      short: "70–90 m 最大速度段实测：最大缓冲膝角约 145°，触地足–地角约 19.5°（预跖屈），支撑期制动/推进约 37%/63%。",
+      names: "Usain Bolt 2011 Zagreb 70–90 m 高速摄像实测（Čoh et al. 2018）",
+      weights: { posture: 0.08, hipDrive: 0.28, kneeElastic: 0.14, braking: 0.2, frontSide: 0.2, foldRecovery: 0.04, arm: 0.06 },
+    },
+    asia: {
+      label: "亚洲名将技术模型 · 前侧节奏型",
+      short: "强调前摆膝领先、折叠回收、摆臂连续和节奏控制，让步幅与步频配合而不是单独追一项极限。",
+      names: "苏炳添等亚洲名将公开技术讨论提炼（文献模型，非逐帧实测）",
+      weights: { posture: 0.1, hipDrive: 0.15, kneeElastic: 0.08, braking: 0.08, frontSide: 0.25, foldRecovery: 0.14, arm: 0.2 },
+    },
+    china: {
+      label: "中国名将技术模型 · 前倾送髋型",
+      short: "强调低平快启动、整体前倾与送髋、落脚控制和从起跑到途中跑的节奏衔接。",
+      names: "苏炳添、谢震业、张培萌等公开技术路径提炼（文献模型，非逐帧实测）",
+      weights: { posture: 0.22, hipDrive: 0.23, kneeElastic: 0.07, braking: 0.16, frontSide: 0.2, foldRecovery: 0.04, arm: 0.08 },
+    },
+    jiangsu: {
+      label: "江苏姚俊组 · 前倒 / 画圆摆臂 / 放脚型",
+      short: "以前倒出步打开髋部与向前性、画圆式摆臂保持连续加速、放脚训练高重心椭圆下摆。",
+      names: "李睿（2020）记录的江苏省姚俊田径短跑组技术训练案例",
+      weights: { posture: 0.2, hipDrive: 0.15, kneeElastic: 0.05, braking: 0.05, frontSide: 0.2, foldRecovery: 0.1, arm: 0.25 },
+    },
+  };
+
+  function computePoseTechnicalComparison() {
+    const frame = selectedPoseFrame();
+    if (!frame) return null;
+    const angles = frame.angles;
+    const ranges = poseReferenceRanges(frame.stage);
+    const isAir = ranges.mode === "air";
+    const poseFrames = (state.poseFrames.length ? state.poseFrames : [frame]).filter((item) => item?.angles);
+    const reliability = angles.reliability || {};
+    const relOf = (key) => clamp(reliability[key] ?? angles.overallReliability ?? angles.visibility ?? 1, 0, 1);
+    const trustAngle = (key) => relOf(key) >= 0.42;
+    const qualityScore = (keys, rawScore) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      const averageReliability = list.reduce((sum, key) => sum + relOf(key), 0) / list.length;
+      if (averageReliability >= 0.55) return rawScore;
+      if (averageReliability >= 0.42) return rawScore * 0.62 + 65 * 0.38;
+      return 45;
+    };
+    const angleRange = (key) => {
+      const values = poseFrames
+        .filter((item) => clamp(item.angles.reliability?.[key] ?? item.angles.overallReliability ?? 1, 0, 1) >= 0.42)
+        .map((item) => item.angles[key])
+        .filter((value) => Number.isFinite(value));
+      return values.length >= 2 ? Math.max(...values) - Math.min(...values) : null;
+    };
+    const shoulderRanges = [angleRange("shoulderLeft"), angleRange("shoulderRight")].filter((value) => value !== null);
+    const shoulderVariation = shoulderRanges.length
+      ? shoulderRanges.reduce((sum, value) => sum + value, 0) / shoulderRanges.length
+      : null;
+
+    const posture = qualityScore("torso", rangeScore(angles.torsoLean, ranges.torso, 20));
+    const hipDrive = isAir
+      ? qualityScore(
+          ["otherKnee", "kneeDrive"],
+          (rangeScore(angles.otherKnee, ranges.frontKnee, 30) + rangeScore(angles.kneeDriveHeight, ranges.kneeDrive, 0.5)) / 2,
+        )
+      : qualityScore("hip", rangeScore(angles.hip, ranges.hip, 48));
+    const kneeElastic = isAir
+      ? qualityScore("otherKnee", rangeScore(angles.otherKnee, ranges.frontKnee, 30))
+      : qualityScore("knee", rangeScore(angles.knee, ranges.knee, 34));
+    const braking = isAir ? 68 : qualityScore("landing", rangeScore(angles.landingOffset, ranges.landing, 0.34));
+    const frontSide = isAir
+      ? qualityScore(
+          ["otherKnee", "thighSeparation", "kneeDrive"],
+          (rangeScore(angles.otherKnee, ranges.frontKnee, 30) +
+            rangeScore(angles.thighSeparation, ranges.split, 42) +
+            rangeScore(angles.kneeDriveHeight, ranges.kneeDrive, 0.5)) /
+            3,
+        )
+      : qualityScore("thighSeparation", rangeScore(angles.thighSeparation, ranges.split, 42));
+    const foldRecovery = isAir
+      ? qualityScore(
+          ["knee", "kneeDrive", "heelRecovery"],
+          (rangeScore(angles.knee, ranges.rearKnee, 34) +
+            rangeScore(angles.kneeDriveHeight, ranges.kneeDrive, 0.5) +
+            rangeScore(angles.heelRecoveryHeight, ranges.heelRecovery, 0.55)) /
+            3,
+        )
+      : 62;
+    const elbowScore = qualityScore("elbow", rangeScore(angles.elbow, ranges.elbow, 38));
+    const asymmetryScore =
+      angles.armAsymmetry !== null && Number.isFinite(angles.armAsymmetry)
+        ? clamp(100 - Math.abs(angles.armAsymmetry) * 2.2, 25, 100)
+        : 68;
+    const swingScore = shoulderVariation !== null ? clamp(55 + shoulderVariation * 2.2, 35, 100) : 68;
+    const arm = qualityScore(
+      ["elbow", "elbowLeft", "elbowRight"],
+      elbowScore * 0.56 + asymmetryScore * 0.22 + swingScore * 0.22,
+    );
+    const featureScores = { posture, hipDrive, kneeElastic, braking, frontSide, foldRecovery, arm };
+    const features = [
+      { key: "posture", label: "躯干整体前倾", value: angles.torsoLean, display: trustAngle("torso") ? `${angles.torsoLean.toFixed(1)}°` : "--（遮挡）", ref: `${ranges.torso[0]}–${ranges.torso[1]}°`, score: posture },
+      {
+        key: "hipDrive",
+        label: isAir ? "前摆送髋 / 膝高" : "支撑髋打开",
+        value: isAir ? angles.kneeDriveHeight : angles.hip,
+        display: isAir
+          ? trustAngle("kneeDrive")
+            ? `${angles.kneeDriveHeight.toFixed(2)}×`
+            : "--（遮挡）"
+          : trustAngle("hip")
+            ? `${angles.hip.toFixed(1)}°`
+            : "--（遮挡）",
+        ref: isAir ? `${ranges.kneeDrive[0].toFixed(2)}–${ranges.kneeDrive[1].toFixed(2)}×` : `${ranges.hip[0]}–${ranges.hip[1]}°`,
+        score: hipDrive,
+      },
+      {
+        key: "kneeElastic",
+        label: isAir ? "前摆膝打开" : "支撑膝弹性",
+        value: isAir ? angles.otherKnee : angles.knee,
+        display: trustAngle(isAir ? "otherKnee" : "knee")
+          ? `${(isAir ? angles.otherKnee : angles.knee).toFixed(1)}°`
+          : "--（遮挡）",
+        ref: isAir ? `${ranges.frontKnee[0]}–${ranges.frontKnee[1]}°` : `${ranges.knee[0]}–${ranges.knee[1]}°`,
+        score: kneeElastic,
+      },
+      {
+        key: "braking",
+        label: isAir ? "空中阶段落脚" : "落脚制动控制",
+        value: isAir ? null : angles.landingOffset,
+        display: isAir
+          ? "不直接评价"
+          : trustAngle("landing")
+            ? `${angles.landingOffset >= 0 ? "+" : ""}${(angles.landingOffset * 100).toFixed(1)}%`
+            : "--（遮挡）",
+        ref: isAir ? "腾空/摆动期" : `${Math.round(ranges.landing[0] * 100)}%–${Math.round(ranges.landing[1] * 100)}%`,
+        score: braking,
+      },
+      {
+        key: "frontSide",
+        label: isAir ? "前侧膝 / 分离" : "大腿分离与剪刀结构",
+        value: angles.thighSeparation,
+        display: trustAngle("thighSeparation") ? `${angles.thighSeparation.toFixed(1)}°` : "--（遮挡）",
+        ref: `${ranges.split[0]}–${ranges.split[1]}°`,
+        score: frontSide,
+      },
+      {
+        key: "foldRecovery",
+        label: isAir ? "后折 / 脚跟回收" : "后折回收",
+        value: isAir ? angles.heelRecoveryHeight : null,
+        display: isAir
+          ? trustAngle("heelRecovery")
+            ? `${angles.heelRecoveryHeight.toFixed(2)}×`
+            : "--（遮挡）"
+          : "本阶段不直接评价",
+        ref: isAir ? `${ranges.heelRecovery[0].toFixed(2)}–${ranges.heelRecovery[1].toFixed(2)}×` : "腾空/摆动再看",
+        score: foldRecovery,
+      },
+      {
+        key: "arm",
+        label: "摆臂连续性",
+        value: angles.elbow,
+        display: trustAngle("elbow") && angles.elbow !== null ? `${angles.elbow.toFixed(1)}°` : "可见不足",
+        ref: shoulderVariation !== null ? `肘 ${ranges.elbow[0]}–${ranges.elbow[1]}° · 肩变化 ${Math.round(shoulderVariation)}°` : `肘 ${ranges.elbow[0]}–${ranges.elbow[1]}°`,
+        score: arm,
+      },
+    ];
+    const similarities = Object.entries(ELITE_TECH_PROFILES)
+      .map(([key, profile]) => {
+        let weighted = 0;
+        let totalWeight = 0;
+        Object.entries(profile.weights).forEach(([feature, weight]) => {
+          weighted += (featureScores[feature] ?? 65) * weight;
+          totalWeight += weight;
+        });
+        return {
+          key,
+          label: profile.label,
+          short: profile.short,
+          names: profile.names,
+          similarity: Math.round(clamp(weighted / Math.max(0.001, totalWeight), 0, 100)),
+        };
+      })
+      .sort((a, b) => b.similarity - a.similarity);
+    return {
+      frame,
+      ranges,
+      features,
+      similarity: similarities,
+    };
+  }
+
+  function buildPoseTechnicalCompareHtml(tech, selectedRegion, report = false) {
+    if (!tech) return "";
+    const scoreTone = (score) => (score >= 82 ? "#3f7421" : score >= 65 ? "#8a6a22" : "#a14c35");
+    const orderedSimilarity = [...tech.similarity].sort(
+      (a, b) =>
+        Number(b.key === selectedRegion) - Number(a.key === selectedRegion) || b.similarity - a.similarity,
+    );
+    if (report) {
+      return `<h2 class="section">关节角度与技术风格对照</h2>
+        <section style="padding:16px;border:1px solid #dedcd4;border-radius:15px;background:#f7f5ef">
+          <p style="margin:0 0 10px;color:#666d63;font-size:10px">${escapeHtml(tech.frame.label)} · ${escapeHtml(tech.ranges.label)}。下面是当前帧关节角与文献技术模型的相似度，不是把某位名将的逐帧角度当成公开真值。</p>
+          <div class="table-wrap"><table><thead><tr><th>技术特征</th><th>你的值</th><th>参考方向</th><th>匹配度</th></tr></thead><tbody>
+            ${tech.features.map((feature) => `<tr><td>${escapeHtml(feature.label)}</td><td><b>${escapeHtml(feature.display)}</b></td><td>${escapeHtml(feature.ref)}</td><td style="color:${scoreTone(feature.score)};font-weight:800">${Math.round(feature.score)}%</td></tr>`).join("")}
+          </tbody></table></div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:9px;margin-top:12px">
+            ${orderedSimilarity.map((item) => `<article style="padding:11px 12px;border:1px solid ${item.key === selectedRegion ? "#7ba334" : "#dedcd4"};border-radius:11px;background:#fff"><span style="color:#7a8077;font-size:8px">${escapeHtml(item.names)}</span><strong style="display:block;margin-top:4px;font-size:12px">${escapeHtml(item.label)}</strong><b style="display:block;margin-top:5px;color:${scoreTone(item.similarity)};font-size:20px">${item.similarity}%</b><small style="display:block;margin-top:4px;color:#7a8077;font-size:9px;line-height:1.5">${escapeHtml(item.short)}</small></article>`).join("")}
+          </div>
+        </section>`;
+    }
+    return `
+      <div class="benchmark-card">
+        <span>POSE ANGLES · 技术特点对照</span>
+        <h3>${escapeHtml(tech.frame.label)} · ${escapeHtml(tech.ranges.label)}</h3>
+        <p>下面直接比较当前帧关节角与文献技术模型。名将的公开成绩可以精确比较，但没有同口径逐帧关节角数据库，因此这里比较“技术风格”，不伪造某位名将的精确角度。</p>
+        <div class="benchmark-metric-list">
+          ${tech.features
+            .map(
+              (feature) => `<div class="benchmark-metric">
+                <span>${escapeHtml(feature.label)}</span>
+                <strong>${escapeHtml(feature.display)}</strong>
+                <small>参考 ${escapeHtml(feature.ref)} · 匹配 ${Math.round(feature.score)}%</small>
+              </div>`,
+            )
+            .join("")}
+        </div>
+      </div>
+      <div class="benchmark-prototypes">
+        ${orderedSimilarity
+          .map(
+            (item) => `<article class="benchmark-prototype${item.key === selectedRegion ? " is-selected" : ""}">
+              <span>${escapeHtml(item.names)}</span>
+              <h4>${escapeHtml(item.label)}</h4>
+              <b>${item.similarity}%</b>
+              <p>${escapeHtml(item.short)}</p>
+            </article>`,
+          )
+          .join("")}
+      </div>
+      <p class="benchmark-caveat">这里比较的是阶段关节角与动作技术：世界“博尔特实测”使用 Čoh 等（2018）公开高速摄像数据；亚洲名将模型（苏炳添等公开技术讨论）和中国名将模型（苏炳添、谢震业、张培萌等技术路径）是文献提炼，不是逐帧实测；江苏姚俊组模型来自训练案例。不会把模型相似度写成某位名将本人的精确角度。</p>
+    `;
+  }
+
+  function buildBoltMeasuredCompareHtml(tech, report = false) {
+    if (!tech) return "";
+    const frame = tech.frame;
+    const angles = frame.angles;
+    const ranges = tech.ranges;
+    const reliability = angles.reliability || {};
+    const reliable = (key) => clamp(reliability[key] ?? angles.overallReliability ?? 1, 0, 1) >= 0.42;
+    const isAir = ranges.mode === "air";
+    const kneeComparable =
+      !isAir && reliable("knee") && ["contact", "support", "manual"].includes(frame.stage);
+    const kneeValue = kneeComparable ? angles.knee : null;
+    const kneeDelta = kneeValue !== null ? kneeValue - BOLT_MEASURED_TECH.kneeMaxFlexion : null;
+    const footComparable =
+      !isAir && reliable("footAngle") && ["contact", "manual"].includes(frame.stage);
+    const footValue = footComparable ? Math.abs(angles.footAngle) : null;
+    const footDelta = footValue !== null ? footValue - BOLT_MEASURED_TECH.footGroundAtStrike : null;
+    const landingComparable = !isAir && reliable("landing");
+    const landingValue = landingComparable ? angles.landingOffset * 100 : null;
+    const rows = [
+      {
+        label: "最大缓冲膝角（支撑下沉）",
+        bolt: `约 ${BOLT_MEASURED_TECH.kneeMaxFlexion}°`,
+        yours: kneeValue !== null ? `${kneeValue.toFixed(1)}°` : "--",
+        note:
+          kneeDelta !== null
+            ? `与博尔特实测相差 ${formatSignedNumber(kneeDelta, 1)}°；你的当前阶段是“${ranges.label}”，仅做近似对照。`
+            : isAir
+              ? "当前是腾空/摆动帧，不能与支撑最大缓冲膝角直接比较。"
+              : "当前支撑膝关键点遮挡或阶段不适合比较。",
+      },
+      {
+        label: "触地足–地角（预跖屈）",
+        bolt: `${BOLT_MEASURED_TECH.footGroundAtStrike}°`,
+        yours: footValue !== null ? `${footValue.toFixed(1)}°` : "--",
+        note:
+          footDelta !== null
+            ? `与博尔特实测相差 ${formatSignedNumber(footDelta, 1)}°。视频用脚跟–脚尖斜率近似，足部关键点定义与论文不同。`
+            : "只有触地帧且脚跟/脚尖清晰时才比较；当前帧不能直接对照。",
+      },
+      {
+        label: "支撑期制动控制",
+        bolt: `制动 ${BOLT_MEASURED_TECH.brakingPct}% / 推进 ${BOLT_MEASURED_TECH.propulsionPct}%`,
+        yours: landingValue !== null ? `落脚偏移 ${landingValue >= 0 ? "+" : ""}${landingValue.toFixed(1)}%` : "--",
+        note:
+          landingValue !== null
+            ? "论文用重心相对踝的位置划分制动/推进时间；本工具没有测力台和三维重心，只用落脚偏移判断“是否伸得太前、增加刹车需求”，不能换算成百分比。"
+            : "当前帧没有可靠的落脚偏移；不能与博尔特的制动比例直接比较。",
+      },
+    ];
+    if (report) {
+      return `<h2 class="section">博尔特具名实测关节技术对照</h2>
+        <section style="padding:16px;border:1px solid #dedcd4;border-radius:15px;background:#fff6e8">
+          <p style="margin:0 0 10px;color:#705b4d;font-size:10px">${escapeHtml(BOLT_MEASURED_TECH.event)}；来源：${escapeHtml(BOLT_MEASURED_TECH.source)}。博尔特数据来自 300 Hz 高速摄像与二维人体模型，与你的一次手机视频不是同一测量系统。</p>
+          <div class="table-wrap"><table><thead><tr><th>关节/技术量</th><th>博尔特实测</th><th>你的当前帧</th><th>说明</th></tr></thead><tbody>
+            ${rows.map((row) => `<tr><td>${escapeHtml(row.label)}</td><td><b>${escapeHtml(row.bolt)}</b></td><td><b>${escapeHtml(row.yours)}</b></td><td>${escapeHtml(row.note)}</td></tr>`).join("")}
+          </tbody></table></div>
+          <p style="margin:9px 0 0;color:#8a6d59;font-size:9px">其他实测背景：触地 ${BOLT_MEASURED_TECH.contactMs} ms、腾空 ${BOLT_MEASURED_TECH.flightMs} ms、重心垂直起伏 ${BOLT_MEASURED_TECH.comDropCm} cm。这里仅作为技术背景，不与手机单帧数据混比。</p>
+        </section>`;
+    }
+    return `
+      <div class="benchmark-card">
+        <span>NAMED ATHLETE MEASURED · USAIN BOLT</span>
+        <h3>博尔特实测关节技术 vs 你的当前帧</h3>
+        <p>70–90 m 最大速度段，300 Hz 高速摄像实测。它提供真实具名技术数据，但测量系统和阶段仍与手机视频不同，只比较技术方向。</p>
+        <div class="benchmark-metric-list">
+          ${rows
+            .map(
+              (row) => `<div class="benchmark-metric">
+                <span>${escapeHtml(row.label)}</span>
+                <strong>${escapeHtml(row.yours)}</strong>
+                <small>博尔特 ${escapeHtml(row.bolt)} · ${escapeHtml(row.note)}</small>
+              </div>`,
+            )
+            .join("")}
+        </div>
+        <p class="correction-caveat" style="margin-top:10px">来源：${escapeHtml(BOLT_MEASURED_TECH.source)}。其他实测背景：触地 ${BOLT_MEASURED_TECH.contactMs} ms、腾空 ${BOLT_MEASURED_TECH.flightMs} ms、重心垂直起伏 ${BOLT_MEASURED_TECH.comDropCm} cm；仅作背景，不与手机单帧混比。</p>
+      </div>
+    `;
+  }
+
+  function getBenchmarkRoster(region, sex) {
+    return ELITE_BENCHMARKS[region]?.[sex] || [];
+  }
+
+  function getCurrentModelSnapshot() {
+    const a = state.analysis;
+    if (!a) return null;
+    let cadence = a.cadence;
+    let gait = null;
+    if (state.analysisMode === "gait") {
+      gait = computeGaitMetrics();
+      cadence = gait.cadence;
+    }
+    const stepData = computePoseStepLengths();
+    const stepValues = stepData.steps.map((step) => step.meters).filter((value) => Number.isFinite(value));
+    const stepLength = stepValues.length
+      ? stepValues.reduce((sum, value) => sum + value, 0) / stepValues.length
+      : null;
+    const poseFrame = state.analysisMode === "pose" ? selectedPoseFrame() : null;
+    const poseEvaluation = poseFrame ? evaluatePoseFrame(poseFrame, state.poseFrames) : null;
+    return {
+      mode: state.analysisMode,
+      distance: a.distance,
+      completed: a.completed,
+      averageSpeed: a.completed ? a.averageSpeed : null,
+      peakSpeed: a.peak?.speed ?? null,
+      accelRate: a.accelRate ?? null,
+      retention: a.retention ?? null,
+      cadence: Number.isFinite(cadence) ? cadence : null,
+      stepLength,
+      stepCount: stepValues.length,
+      poseScore: poseEvaluation?.score ?? null,
+      contact: gait?.averageContact ?? null,
+      flight: gait?.averageFlight ?? null,
+    };
+  }
+
+  function formatSignedNumber(value, digits = 2) {
+    if (!Number.isFinite(value)) return "--";
+    return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
+  }
+
+  function renderBenchmarkPanelLegacy() {
+    if (!els.benchmarkBody || !state.analysis) return;
+    const region = ELITE_BENCHMARKS[state.benchmarkRegion] ? state.benchmarkRegion : "world";
+    const sex = state.benchmarkSex === "female" ? "female" : "male";
+    const sexLabel = sex === "female" ? "女子" : "男子";
+    const group = ELITE_BENCHMARKS[region];
+    const roster = getBenchmarkRoster(region, sex);
+    const snapshot = getCurrentModelSnapshot();
+    const userPb = Number.isFinite(state.benchmarkPb) && state.benchmarkPb >= 8 && state.benchmarkPb <= 30
+      ? state.benchmarkPb
+      : null;
+
+    $$("button[data-benchmark-region]", els.benchmarkRegionTabs).forEach((button) => {
+      const active = button.dataset.benchmarkRegion === region;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+    $$("button[data-benchmark-sex]", els.benchmarkSexTabs).forEach((button) => {
+      const active = button.dataset.benchmarkSex === sex;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+    if (document.activeElement !== els.benchmarkPbInput) {
+      els.benchmarkPbInput.value = userPb !== null ? userPb.toFixed(2) : "";
+    }
+    els.benchmarkNote.textContent = `${group.label} · ${sexLabel} · ${roster.length || 0} 条同口径数据`;
+    const poseTech = computePoseTechnicalComparison();
+    const poseTechHtml = poseTech
+      ? buildPoseTechnicalCompareHtml(poseTech, region)
+      : `<div class="benchmark-card">
+          <span>POSE ANGLES · 技术特点对照</span>
+          <h3>先识别一个姿态关键帧，再做关节角技术特点对比</h3>
+          <p>当前模式还没有可用的二维人体姿态。切换到“姿态角度分析”，识别当前帧或逐帧跟踪后，这里会显示你的阶段关节角，并与世界精英臀鞭打型、亚洲前侧节奏型、中国前倾送髋型、江苏姚俊组技术型做特征相似度对照。</p>
+        </div>`;
+
+    if (!roster.length) {
+      els.benchmarkBody.innerHTML = `
+        ${poseTechHtml}
+        <div class="benchmark-card">
+          <span>NO MATCHED DATA</span>
+          <h3>${escapeHtml(group.label)}暂无${sexLabel}同口径数据</h3>
+          <p>李睿（2020）论文中的步长、步频和 100 m 测试数据来自姚俊组 3 名男子运动员，没有提供女子组对应表。可切换到“男子”查看，或选择“中国 / 亚洲 / 世界”女子标杆。</p>
+        </div>
+        <p class="benchmark-caveat">不会用男子数据代替女子常模，也不会虚构论文中没有的数据。</p>
+      `;
+      return;
+    }
+
+    const best = roster.reduce((winner, athlete) => (athlete.pb < winner.pb ? athlete : winner), roster[0]);
+    const nearest = userPb !== null
+      ? roster.reduce((closest, athlete) =>
+          Math.abs(athlete.pb - userPb) < Math.abs(closest.pb - userPb) ? athlete : closest,
+        )
+      : null;
+    const pbGap = userPb !== null ? userPb - best.pb : null;
+    const nearestGap = userPb !== null && nearest ? userPb - nearest.pb : null;
+    const groupStepMean = JIANGSU_GROUP_BENCHMARK.step;
+    const groupCadenceMean = JIANGSU_GROUP_BENCHMARK.cadence;
+    const stepDelta = Number.isFinite(snapshot.stepLength) ? snapshot.stepLength - groupStepMean : null;
+    const cadenceDelta = Number.isFinite(snapshot.cadence) ? snapshot.cadence - groupCadenceMean : null;
+    const combinedSpeed =
+      Number.isFinite(snapshot.stepLength) && Number.isFinite(snapshot.cadence)
+        ? snapshot.stepLength * snapshot.cadence
+        : null;
+    const groupCombinedSpeed = groupStepMean * groupCadenceMean;
+
+    const modeLabel =
+      snapshot.mode === "pose" ? "姿态模型" : snapshot.mode === "gait" ? "移动跟拍步态模型" : "固定机位速度模型";
+    const snapshotHtml = `
+      <div class="benchmark-card is-primary">
+        <span>YOUR CURRENT MODEL</span>
+        <h3>${modeLabel}${snapshot.poseScore !== null ? ` · 结构分 ${snapshot.poseScore}` : ""}</h3>
+        <p>${
+          snapshot.completed && Math.abs(snapshot.distance - 100) < 0.01
+            ? "当前视频已按 100 m 标定，平均速度可与 100 m 成绩的平均速度做近似比较。"
+            : `当前标定距离为 ${snapshot.distance} m；不会把其他距离的平均速度直接冒充 100 m 成绩。`
+        }</p>
+        <div class="benchmark-metric-list">
+          <div class="benchmark-metric"><span>峰值速度</span><strong>${snapshot.peakSpeed !== null ? snapshot.peakSpeed.toFixed(2) : "--"} m/s</strong><small>视频轨迹估算</small></div>
+          <div class="benchmark-metric"><span>当前距离均速</span><strong>${snapshot.averageSpeed !== null ? snapshot.averageSpeed.toFixed(2) : "--"} m/s</strong><small>${snapshot.completed ? `${snapshot.distance} m 有效位移` : "未检测完整冲线"}</small></div>
+          <div class="benchmark-metric"><span>最大加速</span><strong>${snapshot.accelRate !== null ? snapshot.accelRate.toFixed(2) : "--"} m/s²</strong><small>估算值</small></div>
+          <div class="benchmark-metric"><span>末段保持率</span><strong>${snapshot.retention !== null ? `${Math.round(snapshot.retention * 100)}%` : "--"}</strong><small>末速 / 峰值</small></div>
+          <div class="benchmark-metric"><span>步频</span><strong>${snapshot.cadence !== null ? snapshot.cadence.toFixed(2) : "--"} 步/s</strong><small>${snapshot.mode === "gait" ? "由触地间隔计算" : "由画面周期估算"}</small></div>
+          <div class="benchmark-metric"><span>平均步长</span><strong>${snapshot.stepLength !== null ? snapshot.stepLength.toFixed(3) : "--"} m</strong><small>${snapshot.stepLength !== null ? `${snapshot.stepCount} 个相邻触地` : "需姿态触地关键帧 + 比例尺"}</small></div>
+        </div>
+      </div>
+    `;
+
+    const rosterHtml = roster
+      .map(
+        (athlete) => `<article class="benchmark-athlete${nearest?.name === athlete.name ? " is-nearest" : ""}">
+          ${nearest?.name === athlete.name ? "<em>与你最接近</em>" : ""}
+          <span>${escapeHtml(athlete.country)} · ${escapeHtml(athlete.note)}</span>
+          <strong>${escapeHtml(athlete.name)}</strong>
+          <b>${athlete.pb.toFixed(2)} s</b>
+          <small>100 m 平均速度 ${(100 / athlete.pb).toFixed(2)} m/s</small>
+          ${
+            athlete.step
+              ? `<small>论文测试 ${athlete.test100.toFixed(2)} s · 步长 ${athlete.step.toFixed(2)} m · 步频 ${athlete.cadence.toFixed(2)} 步/s</small>`
+              : ""
+          }
+        </article>`,
+      )
+      .join("");
+
+    const rosterCard = `
+      <div class="benchmark-card">
+        <span>${escapeHtml(group.label.toUpperCase())} · ${sexLabel}</span>
+        <h3>${userPb !== null && nearest ? `你的 100 m PB ${userPb.toFixed(2)} s，最接近 ${escapeHtml(nearest.name)}` : "输入你的 100 m 最好成绩即可计算差距"}</h3>
+        <p>${
+          userPb !== null
+            ? `与组内最好成绩 ${best.pb.toFixed(2)} s 相差 ${formatSignedNumber(pbGap, 2)} s；与最接近的 ${nearest.name} 相差 ${formatSignedNumber(nearestGap, 2)} s。PB 比较只代表比赛成绩层级，不代表动作结构完全相同。`
+            : "100 m 最好成绩是公开、同口径的个人比赛指标；动作角度、触地时间和力量数据并没有同样完整的公开名将数据库。"
+        }</p>
+        <div class="benchmark-roster">${rosterHtml}</div>
+      </div>
+    `;
+
+    const stepCompareText =
+      stepDelta !== null
+        ? `当前平均步长 ${snapshot.stepLength.toFixed(3)} m，比 ${JIANGSU_GROUP_BENCHMARK.label} ${groupStepMean.toFixed(2)} m ${stepDelta >= 0 ? "高" : "低"} ${Math.abs(stepDelta).toFixed(3)} m（${formatSignedNumber((stepDelta / groupStepMean) * 100, 1)}%）。`
+        : "当前还没有可换算为米的相邻触地步长。请先切到移动跟拍步态标记完整步态，再在姿态模式提取触地关键帧并设定比例尺。";
+    const cadenceCompareText =
+      cadenceDelta !== null
+        ? `当前步频 ${snapshot.cadence.toFixed(2)} 步/s，比论文组均值 ${groupCadenceMean.toFixed(2)} 步/s ${cadenceDelta >= 0 ? "高" : "低"} ${Math.abs(cadenceDelta).toFixed(2)} 步/s（${formatSignedNumber((cadenceDelta / groupCadenceMean) * 100, 1)}%）。`
+        : "当前视频没有可用的步频估算；请确保人物在画面中清晰、固定机位且没有严重镜头平移。";
+
+    const compareCards = `
+      <div class="benchmark-compare-grid">
+        <article class="benchmark-compare-card">
+          <span>STEP LENGTH · 同口径案例</span>
+          <h4>步长对比</h4>
+          <p>${stepCompareText}</p>
+          <small>来源：${JIANGSU_GROUP_BENCHMARK.source}。论文数据为 100 m 测试均值，单个视频片段和比例尺误差会影响直接可比性。</small>
+        </article>
+        <article class="benchmark-compare-card">
+          <span>CADENCE · 同口径案例</span>
+          <h4>步频对比</h4>
+          <p>${cadenceCompareText}</p>
+          <small>步频来自速度模式画面周期估算或步态触地间隔；不同测速方式和不同跑速阶段不能当作完全相同指标。</small>
+        </article>
+        <article class="benchmark-compare-card">
+          <span>STEP × CADENCE</span>
+          <h4>步长与步频配合</h4>
+          <p>${
+            combinedSpeed !== null
+              ? `按当前步长 × 步频估算约 ${combinedSpeed.toFixed(2)} m/s；论文组均值为约 ${groupCombinedSpeed.toFixed(2)} m/s。两者乘积受跑速阶段影响，不能直接当成 100 m 平均速度。`
+              : `论文组的平均配合约为 ${groupStepMean.toFixed(2)} m × ${groupCadenceMean.toFixed(2)} 步/s ≈ ${groupCombinedSpeed.toFixed(2)} m/s；当前还缺步长或步频，暂不计算你的乘积。`
+          }</p>
+          <small>姚俊组经验强调步长与步频协调，而不是单独追求某一项极限；这里用乘积帮助检查两者是否配合。</small>
+        </article>
+        <article class="benchmark-compare-card">
+          <span>100 M PERFORMANCE</span>
+          <h4>100 m 成绩差距</h4>
+          <p>${
+            userPb !== null
+              ? `你的输入成绩 ${userPb.toFixed(2)} s。${group.label}${sexLabel}最好成绩 ${best.pb.toFixed(2)} s，均值 ${(roster.reduce((sum, athlete) => sum + athlete.pb, 0) / roster.length).toFixed(2)} s。`
+              : "在上方输入你的 100 m 最好成绩后，可显示与组内最好成绩、均值和最接近名将的秒数差距。"
+          }</p>
+          <small>成绩比较只适用于 100 m 正式计时；视频估速、手计时和电子计时不可直接混用。</small>
+        </article>
+      </div>
+    `;
+
+    els.benchmarkBody.innerHTML = `
+      ${poseTechHtml}
+      <div class="benchmark-summary">${snapshotHtml}${rosterCard}</div>
+      ${compareCards}
+      <p class="benchmark-caveat">同口径限制：世界/亚洲/中国名将的公开资料可可靠提供 100 m 成绩与纪录；当前没有公开、统一采样方式的“名将本人二维关节角、触地时间、地面反力”数据库，所以关节角部分比较的是文献提炼的技术模型和风格相似度，不会伪造博尔特、苏炳添等名将的精确角度。李睿（2020）额外提供姚俊组男子 100 m 测试的步长与步频，供动作模型参考。</p>
+    `;
+  }
+
+  function buildBenchmarkReportLegacy() {
+    const snapshot = getCurrentModelSnapshot();
+    if (!snapshot) return "";
+    const regionKey = ELITE_BENCHMARKS[state.benchmarkRegion] ? state.benchmarkRegion : "world";
+    const sex = state.benchmarkSex === "female" ? "female" : "male";
+    const group = ELITE_BENCHMARKS[regionKey];
+    const roster = getBenchmarkRoster(regionKey, sex);
+    const userPb = Number.isFinite(state.benchmarkPb) && state.benchmarkPb >= 8 && state.benchmarkPb <= 30
+      ? state.benchmarkPb
+      : null;
+    const best = roster.length ? roster.reduce((winner, athlete) => (athlete.pb < winner.pb ? athlete : winner), roster[0]) : null;
+    const rosterRows = roster
+      .map(
+        (athlete) => `<tr><td>${escapeHtml(athlete.name)}</td><td>${escapeHtml(athlete.country)}</td><td>${athlete.pb.toFixed(2)} s</td><td>${(100 / athlete.pb).toFixed(2)} m/s</td><td>${
+          athlete.step ? `步长 ${athlete.step.toFixed(2)} m / 步频 ${athlete.cadence.toFixed(2)} 步/s` : escapeHtml(athlete.note)
+        }</td></tr>`,
+      )
+      .join("");
+    const stepText = Number.isFinite(snapshot.stepLength)
+      ? `${snapshot.stepLength.toFixed(3)} m（论文组均值 ${JIANGSU_GROUP_BENCHMARK.step.toFixed(2)} m）`
+      : "--（需姿态触地关键帧与比例尺）";
+    const cadenceText = Number.isFinite(snapshot.cadence)
+      ? `${snapshot.cadence.toFixed(2)} 步/s（论文组均值 ${JIANGSU_GROUP_BENCHMARK.cadence.toFixed(2)} 步/s）`
+      : "--";
+    const poseTech = computePoseTechnicalComparison();
+    const poseTechHtml = poseTech
+      ? buildPoseTechnicalCompareHtml(poseTech, regionKey, true)
+      : `<h2 class="section">关节角度与技术风格对照</h2><p style="color:#7a8077;font-size:10px">本报告导出时尚未识别姿态关键帧，因此没有生成关节角技术风格相似度。</p>`;
+    return `${poseTechHtml}<h2 class="section">精英标杆与成绩对照</h2>
+      <section style="padding:16px;border:1px solid #dedcd4;border-radius:15px;background:#f7f5ef">
+        <h3 style="margin:0 0 8px;font-size:16px">你的当前模型</h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px">
+          <div style="padding:10px;border:1px solid #dedcd4;border-radius:10px;background:#fff"><small>峰值速度</small><strong style="display:block;font-size:17px">${snapshot.peakSpeed !== null ? `${snapshot.peakSpeed.toFixed(2)} m/s` : "--"}</strong></div>
+          <div style="padding:10px;border:1px solid #dedcd4;border-radius:10px;background:#fff"><small>当前距离均速</small><strong style="display:block;font-size:17px">${snapshot.averageSpeed !== null ? `${snapshot.averageSpeed.toFixed(2)} m/s` : "--"}</strong></div>
+          <div style="padding:10px;border:1px solid #dedcd4;border-radius:10px;background:#fff"><small>步长</small><strong style="display:block;font-size:17px">${escapeHtml(stepText)}</strong></div>
+          <div style="padding:10px;border:1px solid #dedcd4;border-radius:10px;background:#fff"><small>步频</small><strong style="display:block;font-size:17px">${escapeHtml(cadenceText)}</strong></div>
+          <div style="padding:10px;border:1px solid #dedcd4;border-radius:10px;background:#fff"><small>100 m 最好成绩</small><strong style="display:block;font-size:17px">${userPb !== null ? `${userPb.toFixed(2)} s` : "未输入"}</strong></div>
+        </div>
+        <h3 style="margin:16px 0 8px;font-size:16px">${escapeHtml(group.label)} · ${sex === "female" ? "女子" : "男子"}</h3>
+        ${
+          roster.length
+            ? `<div class="table-wrap"><table><thead><tr><th>运动员</th><th>代表</th><th>100 m PB</th><th>100 m 均速</th><th>备注/论文模型</th></tr></thead><tbody>${rosterRows}</tbody></table></div>
+               ${
+                 userPb !== null && best
+                   ? `<p style="margin:9px 0 0;color:#555d53;font-size:10px"><b>成绩差距：</b>你的输入成绩与组内最好成绩 ${best.pb.toFixed(2)} s 相差 ${formatSignedNumber(userPb - best.pb, 2)} s。</p>`
+                   : ""
+               }`
+            : `<p style="margin:0;color:#7a8077;font-size:10px">该区域所选性别组没有论文同口径数据。</p>`
+        }
+        <p style="margin:10px 0 0;color:#7a8077;font-size:9px">同口径限制：名将公开成绩可比较；步长/步频只与李睿（2020）江苏姚俊组男子 100 m 测试均值比较。没有公开统一采样方式的名将二维关节角/触地时间数据库，本报告不伪造这些数据。</p>
+      </section>`;
+  }
+
+  const TECHNIQUE_FEATURE_ADVICE = {
+    posture: "保持耳—肩—髋—踝一条斜线；前倾来自脚踝整体前倒，不是弯腰。",
+    hipDrive: "别只想着蹬直膝：摆动末段先把大腿带下来，支撑时让臀腿把身体送向前。",
+    kneeElastic: "膝别锁死也别压扁，像弹簧轻压一下马上回弹，脚一沾地就弹走。",
+    braking: "落脚别伸到前面踩刹车，脚回到身体下方后再向后扒地。",
+    frontSide: "前摆膝先领先，后腿折叠回收，两条腿像剪刀一样一前一后打开。",
+    foldRecovery: "脚跟先向臀部收近，腿像折叠尺变短，再把膝盖向前送出去。",
+    arm: "试试弓步画圆式摆臂：肘向后使力、手掌向后切，再回到前上方，最高点不要停顿。",
+  };
+
+  function buildStepCadenceCompareHtml(snapshot) {
+    if (!snapshot) return "";
+    const groupStepMean = JIANGSU_GROUP_BENCHMARK.step;
+    const groupCadenceMean = JIANGSU_GROUP_BENCHMARK.cadence;
+    const stepDelta = Number.isFinite(snapshot.stepLength) ? snapshot.stepLength - groupStepMean : null;
+    const cadenceDelta = Number.isFinite(snapshot.cadence) ? snapshot.cadence - groupCadenceMean : null;
+    const combinedSpeed =
+      Number.isFinite(snapshot.stepLength) && Number.isFinite(snapshot.cadence)
+        ? snapshot.stepLength * snapshot.cadence
+        : null;
+    const groupCombinedSpeed = groupStepMean * groupCadenceMean;
+    return `
+      <div class="benchmark-compare-grid">
+        <article class="benchmark-compare-card">
+          <span>STEP LENGTH · 动作技术指标</span>
+          <h4>平均步长</h4>
+          <p>${
+            stepDelta !== null
+              ? `当前 ${snapshot.stepLength.toFixed(3)} m，论文组均值 ${groupStepMean.toFixed(2)} m，相差 ${formatSignedNumber(stepDelta, 3)} m（${formatSignedNumber((stepDelta / groupStepMean) * 100, 1)}%）。`
+              : "当前还没有可换算为米的相邻触地步长。先在移动跟拍步态标出完整步态，再到姿态模式提取触地关键帧并设置比例尺。"
+          }</p>
+          <small>来源：${JIANGSU_GROUP_BENCHMARK.source}。这是技术案例均值，不是成绩排名。</small>
+        </article>
+        <article class="benchmark-compare-card">
+          <span>CADENCE · 动作技术指标</span>
+          <h4>步频</h4>
+          <p>${
+            cadenceDelta !== null
+              ? `当前 ${snapshot.cadence.toFixed(2)} 步/s，论文组均值 ${groupCadenceMean.toFixed(2)} 步/s，相差 ${formatSignedNumber(cadenceDelta, 2)} 步/s（${formatSignedNumber((cadenceDelta / groupCadenceMean) * 100, 1)}%）。`
+              : "当前没有可用步频估算；请使用固定机位、人物清晰且无严重镜头平移的视频。"
+          }</p>
+          <small>步频来自画面周期或触地间隔估算，和论文 100 m 测试口径并不完全等价。</small>
+        </article>
+        <article class="benchmark-compare-card">
+          <span>STEP × CADENCE · 配合方式</span>
+          <h4>步长与步频是否配合</h4>
+          <p>${
+            combinedSpeed !== null
+              ? `当前步长 × 步频约 ${combinedSpeed.toFixed(2)} m/s；论文组均值约 ${groupCombinedSpeed.toFixed(2)} m/s。`
+              : `论文组均值约 ${groupStepMean.toFixed(2)} m × ${groupCadenceMean.toFixed(2)} 步/s ≈ ${groupCombinedSpeed.toFixed(2)} m/s；当前还缺步长或步频。`
+          }</p>
+          <small>姚俊组的重点是步长与步频协调，而不是单独把某一项推到极限；乘积只用来观察配合，不当作 100 m 成绩。</small>
+        </article>
+      </div>
+    `;
+  }
+
+  function buildSelectedProfileDetailHtml(poseTech, selectedRegion) {
+    const profile = ELITE_TECH_PROFILES[selectedRegion];
+    if (!profile) return "";
+    const selected = poseTech.similarity.find((item) => item.key === selectedRegion);
+    const featureMap = new Map(poseTech.features.map((feature) => [feature.key, feature]));
+    const ordered = Object.entries(profile.weights)
+      .sort((a, b) => b[1] - a[1])
+      .map(([key, weight]) => ({ feature: featureMap.get(key), weight }))
+      .filter((item) => item.feature);
+    return `
+      <div class="benchmark-profile-detail">
+        <div class="benchmark-profile-head">
+          <div>
+            <span>当前对照技术模型 · ${escapeHtml(profile.names)}</span>
+            <h3>${escapeHtml(profile.label)} · ${selected?.similarity ?? "--"}%</h3>
+            <p>${escapeHtml(profile.short)}</p>
+          </div>
+          <b>${selected?.similarity ?? "--"}%</b>
+        </div>
+        <div class="benchmark-trait-grid">
+          ${ordered
+            .map(({ feature, weight }) => {
+              const tone = feature.score >= 82 ? "match" : feature.score >= 65 ? "partial" : "gap";
+              const label = tone === "match" ? "特点接近" : tone === "partial" ? "部分接近" : "需要调整";
+              return `<article class="benchmark-trait is-${tone}">
+                <div><span>${escapeHtml(feature.label)}</span><em>${label}</em></div>
+                <strong>${escapeHtml(feature.display)}</strong>
+                <small>参考 ${escapeHtml(feature.ref)} · 权重 ${Math.round(weight * 100)}%</small>
+                <p>${escapeHtml(TECHNIQUE_FEATURE_ADVICE[feature.key] || "")}</p>
+              </article>`;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderBenchmarkPanel() {
+    if (!els.benchmarkBody || !state.analysis) return;
+    const region = ELITE_TECH_PROFILES[state.benchmarkRegion] ? state.benchmarkRegion : "world";
+    const profile = ELITE_TECH_PROFILES[region];
+    const poseTech = computePoseTechnicalComparison();
+    const selected = poseTech?.similarity.find((item) => item.key === region);
+    $$("button[data-benchmark-region]", els.benchmarkRegionTabs).forEach((button) => {
+      const active = button.dataset.benchmarkRegion === region;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+    els.benchmarkNote.textContent = `${profile.label}${selected ? ` · 技术特点匹配 ${selected.similarity}%` : " · 等待姿态关键帧"}`;
+    const boltHtml = region === "world" && poseTech ? buildBoltMeasuredCompareHtml(poseTech) : "";
+    if (!poseTech) {
+      els.benchmarkBody.innerHTML = `
+        <div class="benchmark-card">
+          <span>POSE ANGLES · 动作技术特点</span>
+          <h3>先识别一个姿态关键帧，再做动作技术特点匹配</h3>
+          <p>当前还没有可用的人体姿态。切换到“姿态角度分析”，识别当前帧或开启逐帧跟踪后，系统会逐项比较你的躯干前倾、送髋、膝弹性、落脚、折叠回收和摆臂连续性，并计算与世界、亚洲、中国、江苏姚俊组技术模型的相似度。</p>
+        </div>
+        <p class="benchmark-caveat">本面板只做关节角与动作技术特点匹配，不按成绩或速度排名。世界模型包含博尔特 70–90 m 最大速度段的公开实测关节技术；亚洲、中国与江苏部分明确标为文献技术模型。</p>
+      `;
+      return;
+    }
+    els.benchmarkBody.innerHTML = `
+      ${buildPoseTechnicalCompareHtml(poseTech, region)}
+      ${boltHtml}
+      ${buildSelectedProfileDetailHtml(poseTech, region)}
+      <p class="benchmark-caveat">本面板只比较关节角与动作技术特点，不做成绩或速度匹配。世界“博尔特实测”来自 Čoh 等（2018）300 Hz 高速摄像；亚洲、中国、江苏没有同口径公开逐帧关节表，因此标为文献技术模型，不伪造某位名将的精确角度。</p>
+    `;
+  }
+
+  function buildBenchmarkReportHtml() {
+    if (!state.analysis) return "";
+    const region = ELITE_TECH_PROFILES[state.benchmarkRegion] ? state.benchmarkRegion : "world";
+    const poseTech = computePoseTechnicalComparison();
+    if (!poseTech) {
+      return `<h2 class="section">动作技术特点匹配</h2><p style="color:#7a8077;font-size:10px">本报告导出时尚未识别姿态关键帧，因此未生成关节角技术特点相似度。</p>`;
+    }
+    return `${buildPoseTechnicalCompareHtml(poseTech, region, true)}
+      ${region === "world" ? buildBoltMeasuredCompareHtml(poseTech, true) : ""}
+      <section style="padding:16px;border:1px solid #dedcd4;border-radius:15px;background:#f7f5ef;margin-top:10px">
+        <h3 style="margin:0 0 8px;font-size:16px">当前对照：${escapeHtml(ELITE_TECH_PROFILES[region].label)}</h3>
+        <p style="margin:0;color:#5f665d;font-size:10px;line-height:1.65">${escapeHtml(ELITE_TECH_PROFILES[region].short)}</p>
+        <p style="margin:8px 0 0;color:#7a8077;font-size:9px">本部分只比较关节角和动作技术特点，不做成绩或速度匹配。</p>
+      </section>`;
+  }
+
   function getCorrectionPlan() {
     if (!state.analysis) return null;
-    if (state.analysisMode === "gait") return buildGaitCorrectionPlan(computeGaitMetrics());
-    if (state.analysisMode === "pose") return buildPoseCorrectionPlan();
-    return buildSpeedCorrectionPlan(state.analysis);
+    if (state.analysisMode === "gait") {
+      return decorateCorrectionPlan(buildGaitCorrectionPlan(computeGaitMetrics()), "gait");
+    }
+    if (state.analysisMode === "pose") {
+      return decorateCorrectionPlan(buildPoseCorrectionPlan(), "pose");
+    }
+    return decorateCorrectionPlan(buildSpeedCorrectionPlan(state.analysis), "speed");
   }
 
   function renderCorrectionPlan() {
@@ -5428,12 +6452,49 @@
           <small>${escapeHtml(plan.retest)}</small>
         </article>
       </div>
+      ${
+        plan.methods?.length
+          ? `<div class="correction-method-library">
+              <div class="correction-method-head">
+                <strong>训练案例动作库</strong>
+                <span>按本次问题挑 1–2 个加入训练，不要一次全加</span>
+              </div>
+              <div class="correction-method-grid">
+                ${plan.methods
+                  .map(
+                    (method) => `<article class="correction-method-card">
+                      <span>${escapeHtml(method.source)}</span>
+                      <h4>${escapeHtml(method.name)}</h4>
+                      <p>${escapeHtml(method.cue)}</p>
+                      <small>${escapeHtml(method.dose)}</small>
+                      ${method.fault ? `<small>易错：${escapeHtml(method.fault)}</small>` : ""}
+                    </article>`,
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
       <div class="correction-sequence">
         <strong>下一次训练顺序</strong>
         <p>${escapeHtml(plan.sequence)}</p>
         ${
           Number.isFinite(plan.seekTo)
             ? `<button type="button" data-seek="${Number(plan.seekTo)}" data-calibrate="false">回看对应时刻</button>`
+            : ""
+        }
+      </div>
+      <div class="correction-support">
+        <article>
+          <strong>恢复也算训练的一部分</strong>
+          <p>${escapeHtml(plan.recovery)}</p>
+        </article>
+        ${
+          plan.evidenceNote
+            ? `<article>
+                <strong>为什么这样安排</strong>
+                <p>${escapeHtml(plan.evidenceNote)}</p>
+              </article>`
             : ""
         }
       </div>
@@ -5444,6 +6505,38 @@
   function buildCorrectionReportHtml(plan) {
     if (!plan) return "";
     const steps = plan.drillSteps.map((step, index) => `<li style="margin:5px 0"><b>${index + 1}.</b> ${escapeHtml(step)}</li>`).join("");
+    const methodsHtml = plan.methods?.length
+      ? `<div style="margin-top:12px">
+          <b style="display:block;color:#406523;font-size:10px">训练案例动作库（按本次问题选 1–2 个）</b>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:8px">
+            ${plan.methods
+              .map(
+                (method) => `<article style="padding:12px;border:1px solid #dedcd4;border-radius:12px;background:#fff">
+                  <span style="display:block;color:#7a8077;font-size:8px">${escapeHtml(method.source)}</span>
+                  <strong style="display:block;margin-top:4px;font-size:12px">${escapeHtml(method.name)}</strong>
+                  <p style="margin:5px 0 0;color:#5f665d;font-size:10px;line-height:1.6">${escapeHtml(method.cue)}</p>
+                  <small style="display:block;margin-top:5px;color:#7a8077;font-size:9px">${escapeHtml(method.dose)}</small>
+                  ${method.fault ? `<small style="display:block;margin-top:4px;color:#995c45;font-size:9px">易错：${escapeHtml(method.fault)}</small>` : ""}
+                </article>`,
+              )
+              .join("")}
+          </div>
+        </div>`
+      : "";
+    const supportHtml = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:12px">
+      <article style="padding:11px 12px;border:1px solid #dedcd4;border-radius:11px;background:#fff">
+        <b style="color:#406523;font-size:10px">恢复也算训练的一部分</b>
+        <p style="margin:5px 0 0;color:#5f665d;font-size:9px;line-height:1.6">${escapeHtml(plan.recovery)}</p>
+      </article>
+      ${
+        plan.evidenceNote
+          ? `<article style="padding:11px 12px;border:1px solid #dedcd4;border-radius:11px;background:#fff">
+              <b style="color:#406523;font-size:10px">为什么这样安排</b>
+              <p style="margin:5px 0 0;color:#5f665d;font-size:9px;line-height:1.6">${escapeHtml(plan.evidenceNote)}</p>
+            </article>`
+          : ""
+      }
+    </div>`;
     return `<h2 class="section">怎么改 · 本次矫正方案</h2>
       <section style="padding:18px;border:1px solid #dedcd4;border-radius:16px;background:#f7f5ef">
         <span style="display:inline-block;padding:4px 9px;border-radius:999px;background:#c9ff4a;color:#131811;font-size:9px;font-weight:800">${escapeHtml(plan.badge)}</span>
@@ -5469,7 +6562,9 @@
             <small style="display:block;margin-top:7px;color:#7a8077;font-size:9px;line-height:1.55">${escapeHtml(plan.retest)}</small>
           </article>
         </div>
+        ${methodsHtml}
         <p style="margin:12px 0 0;padding:10px 12px;border:1px solid #dedcd4;border-radius:11px;background:#fff;color:#555d53;font-size:10px"><b>下一次训练顺序：</b>${escapeHtml(plan.sequence)}</p>
+        ${supportHtml}
         <p style="margin:10px 0 0;color:#7a8077;font-size:9px">${escapeHtml(plan.caveat)}</p>
       </section>`;
   }
@@ -5623,6 +6718,7 @@
       renderInsights();
     }
     renderCorrectionPlan();
+    renderBenchmarkPanel();
     renderChart();
     updatePlayheadUI();
     drawOverlay();
@@ -5938,6 +7034,14 @@
     const ranges = poseReferenceRanges(frame.stage);
     const isAir = ranges.mode === "air";
     const focusSuffix = frame.cropLabel && frame.cropLabel !== "full" ? " · 自动聚焦" : "";
+    const reliability = angles.reliability || {};
+    const reliabilityOf = (key) => clamp(reliability[key] ?? angles.overallReliability ?? angles.visibility ?? 1, 0, 1);
+    const angleText = (key, value) =>
+      reliabilityOf(key) >= 0.42 && Number.isFinite(value) ? value.toFixed(1) : "--";
+    const ratioText = (key, value, digits = 2) =>
+      reliabilityOf(key) >= 0.42 && Number.isFinite(value) ? value.toFixed(digits) : "--";
+    const trustText = (key, base) =>
+      reliabilityOf(key) < 0.55 ? `${base} · 低可信 ${Math.round(reliabilityOf(key) * 100)}%` : base;
     els.poseRingValue.style.strokeDashoffset = String(320.44 * (1 - evaluation.score / 100));
     els.poseScoreValue.textContent = String(evaluation.score);
     els.poseSourceLabel.textContent =
@@ -5951,34 +7055,194 @@
     els.poseHeadline.textContent = evaluation.headline;
     els.poseDescription.textContent = evaluation.description;
 
-    if (angles.visibility >= 0.64) {
+    const overallReliability = clamp(angles.overallReliability ?? angles.visibility ?? 0, 0, 1);
+    if (overallReliability >= 0.7) {
       els.poseConfidencePill.className = "confidence-pill";
-      els.poseConfidencePill.innerHTML = `<i></i> ${ranges.label} · 清晰 ${Math.round(angles.visibility * 100)}%`;
+      els.poseConfidencePill.innerHTML = `<i></i> ${ranges.label} · 可信 ${Math.round(overallReliability * 100)}%`;
     } else {
       els.poseConfidencePill.className = "confidence-pill medium";
-      els.poseConfidencePill.innerHTML = `<i></i> ${ranges.label} · 可见 ${Math.round(angles.visibility * 100)}%`;
+      els.poseConfidencePill.innerHTML = `<i></i> ${ranges.label} · 可信 ${Math.round(overallReliability * 100)}%`;
     }
-    els.poseTorsoLean.textContent = String(Math.round(angles.torsoLean));
-    els.poseElbowAngle.textContent = angles.elbow !== null ? String(Math.round(angles.elbow)) : "--";
+    els.poseTorsoLean.textContent = angleText("torso", angles.torsoLean);
+    els.poseElbowAngle.textContent = angleText("elbow", angles.elbow);
     if (isAir) {
       els.poseMetricLabelKnee.textContent = "前摆膝角";
       els.poseMetricLabelHip.textContent = "后方腿膝角";
-      els.poseKneeAngle.textContent = String(Math.round(angles.otherKnee));
-      els.poseHipAngle.textContent = String(Math.round(angles.knee));
-      els.poseTorsoHint.textContent = `参考 ${ranges.torso[0]}–${ranges.torso[1]}° · 膝高度 ${angles.kneeDriveHeight.toFixed(2)}×`;
-      els.poseKneeHint.textContent = `参考 ${ranges.frontKnee[0]}–${ranges.frontKnee[1]}° · 大腿分离 ${Math.round(angles.thighSeparation)}°`;
-      els.poseHipHint.textContent = `参考 ${ranges.rearKnee[0]}–${ranges.rearKnee[1]}° · 脚跟回收 ${angles.heelRecoveryHeight.toFixed(2)}×`;
+      els.poseKneeAngle.textContent = angleText("otherKnee", angles.otherKnee);
+      els.poseHipAngle.textContent = angleText("knee", angles.knee);
+      els.poseTorsoHint.textContent = trustText("torso", `参考 ${ranges.torso[0]}–${ranges.torso[1]}° · 膝高度 ${ratioText("kneeDrive", angles.kneeDriveHeight)}×`);
+      els.poseKneeHint.textContent = trustText("otherKnee", `参考 ${ranges.frontKnee[0]}–${ranges.frontKnee[1]}° · 大腿分离 ${angleText("thighSeparation", angles.thighSeparation)}`);
+      els.poseHipHint.textContent = trustText("knee", `参考 ${ranges.rearKnee[0]}–${ranges.rearKnee[1]}° · 脚跟回收 ${ratioText("heelRecovery", angles.heelRecoveryHeight)}×`);
     } else {
       els.poseMetricLabelKnee.textContent = `${ranges.label}膝角`;
       els.poseMetricLabelHip.textContent = `${ranges.label}髋角`;
-      els.poseKneeAngle.textContent = String(Math.round(angles.knee));
-      els.poseHipAngle.textContent = String(Math.round(angles.hip));
-      els.poseTorsoHint.textContent = `参考 ${ranges.torso[0]}–${ranges.torso[1]}° · ${angles.supportSide === "left" ? "左" : "右"}侧支撑`;
-      els.poseKneeHint.textContent = `参考 ${ranges.knee[0]}–${ranges.knee[1]}° · 落地偏移 ${(angles.landingOffset * 100).toFixed(0)}%`;
-      els.poseHipHint.textContent = `参考 ${ranges.hip[0]}–${ranges.hip[1]}° · 大腿分离 ${Math.round(angles.thighSeparation)}°`;
+      els.poseKneeAngle.textContent = angleText("knee", angles.knee);
+      els.poseHipAngle.textContent = angleText("hip", angles.hip);
+      els.poseTorsoHint.textContent = trustText("torso", `参考 ${ranges.torso[0]}–${ranges.torso[1]}° · ${angles.supportSide === "left" ? "左" : "右"}侧支撑`);
+      els.poseKneeHint.textContent = trustText("knee", `参考 ${ranges.knee[0]}–${ranges.knee[1]}° · 落地偏移 ${reliabilityOf("landing") >= 0.42 ? `${(angles.landingOffset * 100).toFixed(1)}%` : "--"}`);
+      els.poseHipHint.textContent = trustText("hip", `参考 ${ranges.hip[0]}–${ranges.hip[1]}° · 大腿分离 ${angleText("thighSeparation", angles.thighSeparation)}`);
     }
     els.poseMetricLabelElbow.textContent = "肘屈角";
-    els.poseElbowHint.textContent = angles.elbow !== null ? `参考 75–105° · 肩角 ${Math.round(angles.shoulder || 0)}°` : "当前帧肘腕不可见";
+    els.poseElbowHint.textContent =
+      reliabilityOf("elbow") >= 0.42
+        ? trustText("elbow", `参考 75–105° · 肩角 ${angleText("shoulder", angles.shoulder)}`)
+        : "当前帧肘腕遮挡严重，暂不显示";
+  }
+
+  function buildPoseDriveChainHtml(frame) {
+    if (!frame) return "";
+    const angles = frame.angles;
+    const ranges = poseReferenceRanges(frame.stage);
+    const isAir = ranges.mode === "air";
+    const reliability = angles.reliability || {};
+    const reliable = (key) => clamp(reliability[key] ?? angles.overallReliability ?? 1, 0, 1) >= 0.42;
+    const degree = (value, key) => (reliable(key) && Number.isFinite(value) ? `${value.toFixed(1)}°` : "--");
+    let title;
+    let current;
+    let explanation;
+    let cue;
+    if (isAir) {
+      title = "臀鞭打视角：大腿要主动把脚“带下来”";
+      current = `前摆髋 ${degree(angles.otherHip, "otherHip")} · 前摆膝 ${degree(angles.otherKnee, "otherKnee")} · 大腿分离 ${degree(angles.thighSeparation, "thighSeparation")} · 前摆膝高度 ${reliable("kneeDrive") ? `${angles.kneeDriveHeight.toFixed(2)}×` : "--"}`;
+      explanation =
+        "郑雪峰等（2022）总结，世界优秀短跑越来越强调摆动末期的积极伸髋（臀鞭打）：大腿主动向前下方摆，而不是只把小腿往前踢。这样能降低脚着地前相对地面的速度，减少“刹车”，并为下一步支撑做准备。";
+      cue = "摆动时先把大腿带下来，脚跟着大腿走；不要为了步幅把脚远远伸到身体前面。";
+    } else {
+      const hipState =
+        !reliable("hip")
+          ? "髋关键点遮挡，暂不判断髋是否打开"
+          : angles.hip < ranges.hip[0]
+          ? "髋仍偏屈，身体还没有完全送到前脚上方"
+          : angles.hip > ranges.hip[1]
+            ? "髋伸展较多，注意不要靠塌腰来补幅度"
+            : "髋已经较充分打开";
+      title = "伸髋—踝屈驱动：别把“蹬直膝”当成唯一动力";
+      current = `支撑髋 ${degree(angles.hip, "hip")} · 支撑膝 ${degree(angles.knee, "knee")} · 踝角 ${degree(angles.ankle, "ankle")} · 足底角 ${degree(angles.footAngle, "footAngle")}`;
+      explanation = `本帧${hipState}。郑雪峰等（2022）指出，短跑向前驱动主要来自伸髋肌群（臀大肌、股二头肌）和踝跖屈肌群（小腿三头肌等）；膝关节更多负责保持重心高度和把髋的力量传到脚。视频只能看角度，不能直接测肌肉激活或地面反力。`;
+      cue =
+        frame.stage === "off"
+          ? "臀腿先把身体向前送，最后用脚掌把地面向后下方“推走”；不要只想着把膝盖蹬直。"
+          : "落地后保持膝有弹性，臀腿继续把身体带向前；脚掌随后快速向后下方送地。";
+    }
+    return `
+      <div style="margin-top:10px;padding:13px 14px;border:1px solid rgba(84,111,56,.22);border-radius:13px;background:#f1f6e7">
+        <span style="display:block;color:#547038;font-family:var(--font-number);font-size:8px;font-weight:850;letter-spacing:.08em">DRIVE CHAIN · 伸髋—踝屈视角</span>
+        <strong style="display:block;margin-top:5px;color:#26321e;font-size:13px;line-height:1.45">${title}</strong>
+        <small style="display:block;margin-top:5px;color:#6e7b63;font-size:9px;line-height:1.55">${current}</small>
+        <p style="margin:7px 0 0;color:#5b6653;font-size:10px;line-height:1.68">${explanation}</p>
+        <div style="margin-top:8px;padding:9px 10px;border-radius:10px;background:#26321e;color:#c9ff4a;font-size:10px;font-weight:760;line-height:1.6">发力意识：${cue}</div>
+        <small style="display:block;margin-top:6px;color:#7a8572;font-size:8px;line-height:1.5">依据：郑雪峰等（2022）；Bezodis et al.（2008）；Clark et al.（2020）。二维角度只是训练线索，不等同于肌电、测力台或三维动作捕捉。</small>
+      </div>
+    `;
+  }
+
+  function analyzeJiangsuTechniques(frame, allFrames = []) {
+    const angles = frame.angles;
+    const ranges = poseReferenceRanges(frame.stage);
+    const isAir = ranges.mode === "air";
+    const reliability = angles.reliability || {};
+    const reliable = (key) => clamp(reliability[key] ?? angles.overallReliability ?? 1, 0, 1) >= 0.42;
+    const torsoTooUpright = reliable("torso") && angles.torsoLean < ranges.torso[0];
+    const torsoTooForward = reliable("torso") && angles.torsoLean > ranges.torso[1];
+    const hipLimited = !isAir && reliable("hip") && angles.hip < ranges.hip[0];
+    const landingIssue =
+      !isAir &&
+      reliable("landing") &&
+      (angles.landingOffset < ranges.landing[0] || angles.landingOffset > ranges.landing[1]);
+    const kneeIssue = isAir
+      ? (reliable("otherKnee") && (angles.otherKnee < ranges.frontKnee[0] || angles.otherKnee > ranges.frontKnee[1])) ||
+        (reliable("knee") && (angles.knee < ranges.rearKnee[0] || angles.knee > ranges.rearKnee[1])) ||
+        (reliable("kneeDrive") && angles.kneeDriveHeight < ranges.kneeDrive[0]) ||
+        (reliable("heelRecovery") && angles.heelRecoveryHeight < ranges.heelRecovery[0])
+      : reliable("knee") && (angles.knee < ranges.knee[0] || angles.knee > ranges.knee[1]);
+    const elbowOutside =
+      reliable("elbow") && angles.elbow !== null && (angles.elbow < ranges.elbow[0] || angles.elbow > ranges.elbow[1]);
+    const frames = (allFrames.length ? allFrames : [frame]).filter((item) => item?.angles);
+    const visibleRange = (key) => {
+      const values = frames
+        .filter((item) => clamp(item.angles.reliability?.[key] ?? item.angles.overallReliability ?? 1, 0, 1) >= 0.42)
+        .map((item) => item.angles[key])
+        .filter((value) => Number.isFinite(value));
+      return values.length >= 2 ? Math.max(...values) - Math.min(...values) : null;
+    };
+    const shoulderRanges = [visibleRange("shoulderLeft"), visibleRange("shoulderRight")].filter((value) => value !== null);
+    const shoulderSwingRange = shoulderRanges.length
+      ? shoulderRanges.reduce((sum, value) => sum + value, 0) / shoulderRanges.length
+      : null;
+    const armSwingLimited = shoulderSwingRange !== null && shoulderSwingRange < 12;
+    const armAsymmetryHigh =
+      reliable("elbowLeft") && reliable("elbowRight") && angles.armAsymmetry !== null && angles.armAsymmetry > 20;
+    const armIssue = elbowOutside || armSwingLimited || armAsymmetryHigh;
+
+    const items = [
+      {
+        key: "forwardFall",
+        name: "前倒出步",
+        score: (torsoTooUpright || hipLimited ? 3.4 : 0) + (torsoTooForward ? 0.5 : 0) + 0.4,
+        reason:
+          torsoTooUpright || hipLimited
+            ? `${torsoTooUpright ? `躯干前倾只有 ${Math.round(angles.torsoLean)}°，偏直立` : "躯干前倾尚可"}${hipLimited ? `，支撑髋角 ${Math.round(angles.hip)}° 仍偏屈` : ""}；适合用前倒出步练“整体前倒—自然出步—髋部打开”。`
+            : torsoTooForward
+              ? "躯干已经偏前倾，前倒出步只做小幅准备练习，不要越练越弯腰。"
+              : "本次不是必须修正项；可在准备活动中小剂量练“整体前倒自然出步”。",
+      },
+      {
+        key: "circleArm",
+        name: "弓步画圆式摆臂",
+        score: (elbowOutside || armSwingLimited ? 2.8 : 0) + (armAsymmetryHigh ? 0.6 : 0) + 0.4,
+        reason: elbowOutside
+          ? `肘屈约 ${Math.round(angles.elbow)}°，偏离本阶段参考；用画圆式摆臂练连续加速，而不是到前后顶点停住。`
+          : armSwingLimited
+            ? `多帧肩角变化约 ${Math.round(shoulderSwingRange)}°，摆幅或连续性可能不足；可试画圆式摆臂。`
+            : armAsymmetryHigh
+              ? `两侧肘角差约 ${Math.round(angles.armAsymmetry)}°，可检查摆臂顶点是否停顿或一侧耸肩。`
+              : "摆臂角度在参考区间；可把“前后画椭圆、顶点不停顿”作为技术保持提示。",
+      },
+      {
+        key: "footDrop",
+        name: "放脚",
+        score: (landingIssue || kneeIssue ? 3.5 : 0) + (isAir ? 0.8 : 0) + 0.4,
+        reason: landingIssue
+          ? "当前落脚位置偏离阶段参考；放脚练高重心下的椭圆下摆、快速归位，重点不要往后坐。"
+          : kneeIssue || isAir
+            ? "当前帧涉及回腿/下摆或支撑弹性；放脚可练“下摆—归位—快速放脚”的连续轨迹。"
+            : "当前不是优先问题；可把放脚作为高重心快速放脚的准备练习。",
+      },
+    ].sort((a, b) => b.score - a.score);
+
+    return items.map((item, index) => ({
+      ...item,
+      label: index === 0 && item.score >= 2.5 ? "本次优先尝试" : item.score >= 2.5 ? "本次可加入" : "保持/准备",
+      method: SPRINT_PRACTICE_LIBRARY[item.key],
+    }));
+  }
+
+  function buildJiangsuTechniqueCard(frame, allFrames = []) {
+    if (!frame) return "";
+    const items = analyzeJiangsuTechniques(frame, allFrames);
+    const top = items[0];
+    return `
+      <div style="margin-top:10px;padding:13px 14px;border:1px solid rgba(174,103,42,.24);border-radius:13px;background:#fff6e8">
+        <span style="display:block;color:#a55b24;font-family:var(--font-number);font-size:8px;font-weight:850;letter-spacing:.08em">JIANGSU CASE · 姚俊组“三大法宝”</span>
+        <strong style="display:block;margin-top:5px;color:#35251b;font-size:13px;line-height:1.45">${top.score >= 2.5 ? "本次优先尝试" : "准备活动可试"}：${top.name}</strong>
+        <p style="margin:6px 0 0;color:#6f5747;font-size:10px;line-height:1.65">${top.reason} 这是从李睿（2020）记录的姚俊组训练案例中提炼的尝试方向，不改变上方角度评分。</p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-top:10px">
+          ${items
+            .map(
+              (item) => `<article style="padding:10px 11px;border:1px solid rgba(174,103,42,.18);border-radius:11px;background:#fff">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <b style="color:#35251b;font-size:11px">${item.name}</b>
+                  <em style="color:#a55b24;font-size:8px;font-style:normal;font-weight:800">${item.label}</em>
+                </div>
+                <p style="margin:5px 0 0;color:#705b4d;font-size:9px;line-height:1.55">${item.reason}</p>
+                <small style="display:block;margin-top:5px;color:#8a6d59;font-size:8px;line-height:1.5">${item.method.dose} ${item.method.fault}</small>
+              </article>`,
+            )
+            .join("")}
+        </div>
+        <small style="display:block;margin-top:7px;color:#8d735f;font-size:8px;line-height:1.5">依据：李睿（2020）对江苏省姚俊田径短跑组的实地观察与访谈。属于单组训练案例，不作为统一技术标准或医学建议。</small>
+      </div>
+    `;
   }
 
   function renderPoseDetailTable() {
@@ -6002,13 +7266,30 @@
     }
     const angles = frame.angles;
     const ranges = poseReferenceRanges(frame.stage);
-    const degree = (value) => (value !== null && value !== undefined ? `${Math.round(value)}°` : "--");
-    const signedDegree = (value) => `${value >= 0 ? "+" : ""}${Math.round(value)}°`;
-    const percent = (value) => `${value >= 0 ? "+" : ""}${Math.round(value * 100)}%`;
+    const reliability = angles.reliability || {};
+    const reliabilityOf = (key) => clamp(reliability[key] ?? angles.overallReliability ?? angles.visibility ?? 1, 0, 1);
+    const isReliable = (key) => reliabilityOf(key) >= 0.42;
+    const degree = (value, key) =>
+      key && !isReliable(key) ? "--" : value !== null && value !== undefined && Number.isFinite(value) ? `${value.toFixed(1)}°` : "--";
+    const signedDegree = (value, key) =>
+      key && !isReliable(key)
+        ? "--"
+        : `${value >= 0 ? "+" : ""}${Number(value).toFixed(1)}°`;
+    const percent = (value, key) =>
+      key && !isReliable(key)
+        ? "--"
+        : `${value >= 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
     const sideLabel = angles.supportSide === "left" ? "左侧" : "右侧";
     const isAir = ranges.mode === "air";
-    const cell = (label, value, hint = "") =>
-      `<div class="pose-angle-cell"><span>${label}</span><strong>${value}</strong><small>${hint}</small></div>`;
+    const cell = (label, value, hint = "", key = "") => {
+      const rel = key ? reliabilityOf(key) : 1;
+      const low = Boolean(key) && rel < 0.55;
+      return `<div class="pose-angle-cell${low ? " is-low-confidence" : ""}">
+        <span>${label}${low ? "<i>低可信</i>" : ""}</span>
+        <strong>${value}</strong>
+        <small>${hint}${key ? ` · 可信 ${Math.round(rel * 100)}%` : ""}</small>
+      </div>`;
+    };
     const lowerLegGroup = isAir
       ? `
         <div class="pose-angle-group">
@@ -6017,12 +7298,12 @@
             <small>${ranges.label}专属参考</small>
           </div>
           <div class="pose-angle-cells">
-            ${cell("后方腿髋角", degree(angles.hip), "肩–髋–膝；空中不视为支撑")}
-            ${cell("后方腿膝角", degree(angles.knee), `训练参考 ${ranges.rearKnee[0]}–${ranges.rearKnee[1]}°`)}
-            ${cell("后方腿踝角", degree(angles.ankle), "膝–踝–脚尖")}
-            ${cell("小腿倾角", signedDegree(angles.shinTilt), "踝在膝前为正")}
-            ${cell("足底角", signedDegree(angles.footAngle), "脚尖相对脚跟抬起为正")}
-            ${cell("脚跟回收高度", `${angles.heelRecoveryHeight.toFixed(2)}×`, `训练参考 ${ranges.heelRecovery[0].toFixed(2)}–${ranges.heelRecovery[1].toFixed(2)}×`)}
+            ${cell("后方腿髋角", degree(angles.hip, "hip"), "肩–髋–膝；空中不视为支撑", "hip")}
+            ${cell("后方腿膝角", degree(angles.knee, "knee"), `训练参考 ${ranges.rearKnee[0]}–${ranges.rearKnee[1]}°`, "knee")}
+            ${cell("后方腿踝角", degree(angles.ankle, "ankle"), "膝–踝–脚尖", "ankle")}
+            ${cell("小腿倾角", signedDegree(angles.shinTilt, "shinTilt"), "踝在膝前为正", "shinTilt")}
+            ${cell("足底角", signedDegree(angles.footAngle, "footAngle"), "脚尖相对脚跟抬起为正", "footAngle")}
+            ${cell("脚跟回收高度", isReliable("heelRecovery") ? `${angles.heelRecoveryHeight.toFixed(2)}×` : "--", `训练参考 ${ranges.heelRecovery[0].toFixed(2)}–${ranges.heelRecovery[1].toFixed(2)}×`, "heelRecovery")}
           </div>
         </div>`
       : `
@@ -6032,12 +7313,12 @@
             <small>${ranges.label}专属参考</small>
           </div>
           <div class="pose-angle-cells">
-            ${cell(`${ranges.label}髋角`, degree(angles.hip), `训练参考 ${ranges.hip[0]}–${ranges.hip[1]}°`)}
-            ${cell(`${ranges.label}膝角`, degree(angles.knee), `训练参考 ${ranges.knee[0]}–${ranges.knee[1]}°`)}
-            ${cell("支撑踝角", degree(angles.ankle), "膝–踝–脚尖")}
-            ${cell("小腿倾角", signedDegree(angles.shinTilt), "踝在膝前为正")}
-            ${cell("足底角", signedDegree(angles.footAngle), "脚尖相对脚跟抬起为正")}
-            ${cell("落地偏移", percent(angles.landingOffset), `训练参考 ${Math.round(ranges.landing[0] * 100)}%–${Math.round(ranges.landing[1] * 100)}%`)}
+            ${cell(`${ranges.label}髋角`, degree(angles.hip, "hip"), `训练参考 ${ranges.hip[0]}–${ranges.hip[1]}°`, "hip")}
+            ${cell(`${ranges.label}膝角`, degree(angles.knee, "knee"), `训练参考 ${ranges.knee[0]}–${ranges.knee[1]}°`, "knee")}
+            ${cell("支撑踝角", degree(angles.ankle, "ankle"), "膝–踝–脚尖", "ankle")}
+            ${cell("小腿倾角", signedDegree(angles.shinTilt, "shinTilt"), "踝在膝前为正", "shinTilt")}
+            ${cell("足底角", signedDegree(angles.footAngle, "footAngle"), "脚尖相对脚跟抬起为正", "footAngle")}
+            ${cell("落地偏移", percent(angles.landingOffset, "landing"), `训练参考 ${Math.round(ranges.landing[0] * 100)}%–${Math.round(ranges.landing[1] * 100)}%`, "landing")}
           </div>
         </div>`;
     const frontLegGroup = isAir
@@ -6048,12 +7329,12 @@
             <small>前侧技术模型</small>
           </div>
           <div class="pose-angle-cells">
-            ${cell("前摆髋角", degree(angles.otherHip), "另一侧肩–髋–膝")}
-            ${cell("前摆膝角", degree(angles.otherKnee), `训练参考 ${ranges.frontKnee[0]}–${ranges.frontKnee[1]}°`)}
-            ${cell("大腿分离角", degree(angles.thighSeparation), `训练参考 ${ranges.split[0]}–${ranges.split[1]}°`)}
-            ${cell("前摆膝高度", `${angles.kneeDriveHeight.toFixed(2)}×`, `训练参考 ${ranges.kneeDrive[0].toFixed(2)}–${ranges.kneeDrive[1].toFixed(2)}×`)}
-            ${cell("髋–踝前移", percent(angles.hipAheadOfAnkle), "髋在较低踝前方为正")}
-            ${cell("前摆膝 / 后膝差", `${Math.round(angles.otherKnee - angles.knee)}°`, "前摆膝角减后方腿膝角")}
+            ${cell("前摆髋角", degree(angles.otherHip, "otherHip"), "另一侧肩–髋–膝", "otherHip")}
+            ${cell("前摆膝角", degree(angles.otherKnee, "otherKnee"), `训练参考 ${ranges.frontKnee[0]}–${ranges.frontKnee[1]}°`, "otherKnee")}
+            ${cell("大腿分离角", degree(angles.thighSeparation, "thighSeparation"), `训练参考 ${ranges.split[0]}–${ranges.split[1]}°`, "thighSeparation")}
+            ${cell("前摆膝高度", isReliable("kneeDrive") ? `${angles.kneeDriveHeight.toFixed(2)}×` : "--", `训练参考 ${ranges.kneeDrive[0].toFixed(2)}–${ranges.kneeDrive[1].toFixed(2)}×`, "kneeDrive")}
+            ${cell("髋–踝前移", percent(angles.hipAheadOfAnkle, "hipAhead"), "髋在较低踝前方为正", "hipAhead")}
+            ${cell("前摆膝 / 后膝差", isReliable("otherKnee") && isReliable("knee") ? `${(angles.otherKnee - angles.knee).toFixed(1)}°` : "--", "前摆膝角减后方腿膝角", "otherKnee")}
           </div>
         </div>`
       : `
@@ -6063,12 +7344,12 @@
             <small>按另一侧腿计算</small>
           </div>
           <div class="pose-angle-cells">
-            ${cell("摆动髋角", degree(angles.otherHip), "另一侧肩–髋–膝")}
-            ${cell("摆动膝角", degree(angles.otherKnee), "屈曲越小，折叠越明显")}
-            ${cell("大腿分离角", degree(angles.thighSeparation), `训练参考 ${ranges.split[0]}–${ranges.split[1]}°`)}
-            ${cell("前摆膝高度", `${angles.kneeDriveHeight.toFixed(2)}×`, "相对躯干长度；骨盆以上为正")}
-            ${cell("脚跟回收高度", `${angles.heelRecoveryHeight.toFixed(2)}×`, "相对躯干长度；越高越接近臀部")}
-            ${cell("髋–踝前移", percent(angles.hipAheadOfAnkle), "髋在支撑踝前方为正")}
+            ${cell("摆动髋角", degree(angles.otherHip, "otherHip"), "另一侧肩–髋–膝", "otherHip")}
+            ${cell("摆动膝角", degree(angles.otherKnee, "otherKnee"), "屈曲越小，折叠越明显", "otherKnee")}
+            ${cell("大腿分离角", degree(angles.thighSeparation, "thighSeparation"), `训练参考 ${ranges.split[0]}–${ranges.split[1]}°`, "thighSeparation")}
+            ${cell("前摆膝高度", isReliable("kneeDrive") ? `${angles.kneeDriveHeight.toFixed(2)}×` : "--", "相对躯干长度；骨盆以上为正", "kneeDrive")}
+            ${cell("脚跟回收高度", isReliable("heelRecovery") ? `${angles.heelRecoveryHeight.toFixed(2)}×` : "--", "相对躯干长度；越高越接近臀部", "heelRecovery")}
+            ${cell("髋–踝前移", percent(angles.hipAheadOfAnkle, "hipAhead"), "髋在支撑踝前方为正", "hipAhead")}
           </div>
         </div>`;
     els.poseAngleTable.innerHTML = `
@@ -6080,14 +7361,16 @@
           <small>可见手臂取平均</small>
         </div>
         <div class="pose-angle-cells">
-          ${cell("躯干前倾角", degree(angles.torsoLean), `训练参考 ${ranges.torso[0]}–${ranges.torso[1]}°`)}
-          ${cell("平均肘屈角", degree(angles.elbow), `训练参考 ${ranges.elbow[0]}–${ranges.elbow[1]}°`)}
-          ${cell("左肘屈角", degree(angles.elbowLeft), "肩–肘–腕")}
-          ${cell("右肘屈角", degree(angles.elbowRight), "肩–肘–腕")}
-          ${cell("左肩角", degree(angles.shoulderLeft), "髋–肩–肘")}
-          ${cell("右肩角", degree(angles.shoulderRight), "髋–肩–肘")}
+          ${cell("躯干前倾角", degree(angles.torsoLean, "torso"), `训练参考 ${ranges.torso[0]}–${ranges.torso[1]}°`, "torso")}
+          ${cell("平均肘屈角", degree(angles.elbow, "elbow"), `训练参考 ${ranges.elbow[0]}–${ranges.elbow[1]}°`, "elbow")}
+          ${cell("左肘屈角", degree(angles.elbowLeft, "elbowLeft"), "肩–肘–腕", "elbowLeft")}
+          ${cell("右肘屈角", degree(angles.elbowRight, "elbowRight"), "肩–肘–腕", "elbowRight")}
+          ${cell("左肩角", degree(angles.shoulderLeft, "shoulderLeft"), "髋–肩–肘", "shoulderLeft")}
+          ${cell("右肩角", degree(angles.shoulderRight, "shoulderRight"), "髋–肩–肘", "shoulderRight")}
         </div>
       </div>
+      ${buildPoseDriveChainHtml(frame)}
+      ${buildJiangsuTechniqueCard(frame, state.poseFrames)}
     `;
   }
 
@@ -8425,7 +9708,7 @@
           : ""
       }</article>`)
       .join("");
-    const correctionHtml = buildCorrectionReportHtml(buildGaitCorrectionPlan(gait));
+    const correctionHtml = buildCorrectionReportHtml(decorateCorrectionPlan(buildGaitCorrectionPlan(gait), "gait"));
     const html = `<!doctype html>
       <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>疾线步态分析报告 · ${escapeHtml(title)}</title>
       <style>
@@ -8439,6 +9722,7 @@
       <h2 class="section">逐步计时</h2><div class="table-wrap"><table><thead><tr><th>步骤</th><th>触地时刻</th><th>触地时间</th><th>腾空时间</th><th>触地占比</th><th>触空比</th></tr></thead><tbody>${rows}</tbody></table></div>
       <h2 class="section">步态解读</h2><section class="insights">${insights}</section>
       ${correctionHtml}
+      ${buildBenchmarkReportHtml()}
       <p class="note">说明：触地时间从脚部首次接触地面计至完全离地，腾空时间从离地计至下一次触地。结果受视频帧率与人工逐帧标注口径影响，仅用于训练复盘，不等同于测力台、压力鞋垫或高速摄像运动捕捉系统。</p></main>
       <footer><span>疾线 STRIDELAB</span><span>移动跟拍 · 只测步态时间与比值</span></footer></div></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -8485,7 +9769,7 @@
           )
           .join("")
       : "<article><h3>尚未识别姿态关键帧</h3><p>请在网页的姿态角度分析模式中识别当前帧或提取步态关键帧。</p></article>";
-    const correctionHtml = buildCorrectionReportHtml(buildPoseCorrectionPlan());
+    const correctionHtml = buildCorrectionReportHtml(decorateCorrectionPlan(buildPoseCorrectionPlan(), "pose"));
     const frameRows = state.poseFrames.length
       ? state.poseFrames
           .map((item) => {
@@ -8560,9 +9844,12 @@
       }</p>
       <section class="hero"><div class="score"><strong>${score ?? "--"}</strong><span>/ 结构分</span></div><div><div class="eyebrow" style="color:#c9ff4a">姿态角度分析</div><h2>${evaluation ? escapeHtml(evaluation.headline) : "等待姿态识别"}</h2><p>${evaluation ? escapeHtml(evaluation.description) : "识别当前帧，或按步态事件提取触地、支撑中期、离地、腾空、摆动五阶段关键帧。"}</p></div></section>
       ${reportMetricsHtml}
+      ${frame ? buildPoseDriveChainHtml(frame) : ""}
+      ${frame ? buildJiangsuTechniqueCard(frame, state.poseFrames) : ""}
       ${measurementHtml}
       <h2 class="section">动作解读与训练建议</h2><section class="insights">${guidanceHtml}</section>
       ${correctionHtml}
+      ${buildBenchmarkReportHtml()}
       <h2 class="section">姿态关键帧数据</h2><div class="table-wrap"><table><thead><tr><th>关键帧</th><th>时刻</th><th>阶段</th><th>阶段专属指标</th><th>结构分</th></tr></thead><tbody>${frameRows}</tbody></table></div>
       <h2 class="section">主要参考文献与模型说明</h2>
       <ol class="refs">
@@ -8579,6 +9866,12 @@
         <li>Winter LC. <em>Relax and Win: Championship Performance in Whatever You Do</em>. San Diego: A.S. Barnes &amp; Company; 1981.</li>
         <li>Winter LC. <em>So You Want to Be a Sprinter</em>. Bud Winter Enterprises; 2010 (originally 1956/1973).</li>
         <li>Winter LC. <em>The Rocket Sprint Start</em>. Bud Winter Enterprises; 2012 (originally 1964).</li>
+        <li>郑雪峰, 陈辉, 苏炳添, 宋庆全, 束洋, 陈小平. 100 m短跑科学化训练进展与趋势——基于运动生物学和方法学的思考. <em>体育科学</em>. 2022;42(2):3–11.</li>
+        <li>李睿. 江苏省优秀短跑运动员的训练手段分析——以姚俊田径短跑组为例[D]. 成都体育学院, 2020.</li>
+        <li>Bezodis IN, Kerwin DG, Salo AIT. Lower-limb mechanics during the support phase of maximum-velocity sprint running. <em>Medicine &amp; Science in Sports &amp; Exercise</em>. 2008;40(4):707–715.</li>
+        <li>Clark KP, Meng CR, Stearne DJ. “Whip from the hip”: Thigh angular motion, ground contact mechanics, and running speed. <em>Biology Open</em>. 2020.</li>
+        <li>Haugen T, Seiler S, Sandbakk Ø, Tønnessen E. The training and development of elite sprint performance: an integration of scientific and best practice literature. <em>Sports Medicine - Open</em>. 2019.</li>
+        <li>Čoh M, Hébert-Losier K, Štuhec S, Babić V, Supej M. Kinematics of Usain Bolt’s maximal sprint velocity. <em>Kinesiology</em>. 2018;50(2):172–180. doi:10.26582/k.50.2.10.</li>
       </ol>
       <p class="note">说明：数据由单目侧面视频的二维人体关键点计算。触地、支撑、离地阶段取画面较低脚作为支撑腿；腾空、摆动阶段比较前摆腿与后方腿折叠回收。五个阶段使用不同指标、权重和训练参考区间。结构分仅用于训练复盘，不等同于三维动作捕捉、测力台或医学诊断；骨盆旋转、髋内收等无法由单视角可靠获得的 3D IK 指标未作输出。</p></main>
       <footer><span>疾线 STRIDELAB</span><span>姿态 · 角度 · 训练建议</span></footer></div></body></html>`;
@@ -8627,7 +9920,7 @@
         }</article>`,
       )
       .join("");
-    const correctionHtml = buildCorrectionReportHtml(buildSpeedCorrectionPlan(a));
+    const correctionHtml = buildCorrectionReportHtml(decorateCorrectionPlan(buildSpeedCorrectionPlan(a), "speed"));
     const generatedAt = new Date().toLocaleString("zh-CN", { hour12: false });
     const html = `<!doctype html>
       <html lang="zh-CN">
@@ -8674,6 +9967,7 @@
             <h2 class="section">训练解读</h2>
             <section class="insights">${insightHtml}</section>
             ${correctionHtml}
+            ${buildBenchmarkReportHtml()}
             <p class="note">说明：${a.isDemo ? "本报告使用模拟示例数据，仅用于展示分析流程。" : "本报告由二维视频轨迹、画面周期与手动标定距离估算生成。"} 评分依据本次视频内的速度、加速与保持表现计算，仅作训练参考，不等同于实验室测力、动作捕捉或正式电子计时。</p>
           </main>
           <footer><span>疾线 STRIDELAB</span><span>把 6 秒，拆成每个胜负瞬间</span></footer>
@@ -9045,6 +10339,12 @@
         }
         seekTo(targetTime);
       }
+    });
+    els.benchmarkRegionTabs.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-benchmark-region]");
+      if (!button) return;
+      state.benchmarkRegion = button.dataset.benchmarkRegion;
+      renderBenchmarkPanel();
     });
 
     els.chartStage.addEventListener("pointermove", (event) => handleChartPointer(event));
